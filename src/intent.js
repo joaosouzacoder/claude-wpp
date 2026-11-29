@@ -3,7 +3,7 @@
 // that is not clearly a command answers NENHUM and goes on to the session as
 // before — so a doubtful reading costs one normal prompt, never a wrong send.
 
-import { execCli } from './claude.js'
+import { oneShotClaude } from './claude.js'
 
 const NENHUM = 'NENHUM'
 // Long text is a prompt for the session, not an instruction to the bot.
@@ -61,15 +61,24 @@ export function textoCitado(raw) {
   return q?.conversation ?? q?.extendedTextMessage?.text ?? q?.documentMessage?.caption ?? null
 }
 
-// A one-shot `claude -p` on the owner's own subscription, not a paid API: he
-// would rather wait than pay per token. User settings and MCP servers are
-// skipped because loading them roughly doubles the startup time, and a
-// classifier needs neither.
-export function classificadorClaude({ bin, model, cwd, timeoutMs, exec = execCli }) {
+// A one-shot Agent SDK query on the owner's own subscription, not a paid API:
+// no tools, no session persistence, and no user settings or MCP servers.
+export function classificadorClaude({ bin = 'claude', model, cwd, timeoutMs, ask = oneShotClaude }) {
   return async (prompt) => {
-    const r = await exec(bin, ['-p', '--model', model, '--setting-sources', 'project', '--strict-mcp-config', prompt], { cwd, timeoutMs })
-    if (r.code !== 0) throw new Error(r.timedOut ? 'tempo esgotado' : (String(r.stderr ?? '').trim().slice(0, 200) || `código ${r.code}`))
-    return r.stdout
+    const r = await ask({
+      bin,
+      cwd,
+      prompt,
+      model,
+      timeoutMs,
+      tools: [],
+      settingSources: [],
+      strictMcpConfig: true,
+      permissionMode: 'dontAsk',
+      maxTurns: 1,
+    })
+    if (!r.ok) throw new Error(r.timedOut ? 'tempo esgotado' : (String(r.error ?? '').trim().slice(0, 200) || 'falha na classificação'))
+    return r.text
   }
 }
 

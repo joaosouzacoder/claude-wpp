@@ -1,13 +1,12 @@
 import { join } from 'node:path'
+import { mkdirSync } from 'node:fs'
 import { loadConfig } from './config.js'
 import { createStore } from './store.js'
 import { createSessions } from './sessions.js'
 import { createHandler } from './handler.js'
 import { createWhatsapp, aceitaDoBot } from './whatsapp.js'
 import { createApi } from './api.js'
-import { runClaude, attachClaude, listAgents, execCli } from './claude.js'
-import { createAttachedRunner } from './attached.js'
-import { createWatcher } from './watcher.js'
+import { runClaude, oneShotClaude, execCli } from './claude.js'
 import { classificadorClaude } from './intent.js'
 import { transcribe } from './transcribe.js'
 import { formatDraft, formatDirect } from './wpp.js'
@@ -20,13 +19,9 @@ import { createRelay, promptFormal, limparFormal } from './relay.js'
 import { createTasks } from './tasks.js'
 import { createReviewer } from './review.js'
 import { openDb } from './db.js'
-import { mkdirSync } from 'node:fs'
 
 // Rewriting one short reply formally; past this, the owner is told it was not sent.
 const FORMALIZAR_TIMEOUT_MS = 3 * 60 * 1000
-// How often each session's transcript is re-read for something it said with
-// no turn of ours in flight. Reading a tail off disk, so it can be frequent.
-const VIGIA_INTERVALO_MS = 15 * 1000
 // How often the media directories are swept: how late a file can be to age
 // out, and how far past its quota the personal archive can run in between.
 const VARREDURA_MIDIA_MS = 15 * 60 * 1000
@@ -45,7 +40,7 @@ async function main() {
   const run = runClaude
 
   // The adapter delivers to the handler and the handler replies through the
-  // adapter, so one of them has to exist first. The bot now connects before the
+  // adapter, so one of them has to exist first. The bot connects before the
   // handler is built — a message arriving in that window is dropped with a log
   // line instead of crashing on a binding that is not initialised yet.
   let handler = null
@@ -56,10 +51,6 @@ async function main() {
     accept: (key) => aceitaDoBot(key, config.authorizedNumber),
     onMessage: (msg) => {
       if (!handler) return log.warn('mensagem chegou antes do handler subir; ignorada.')
-      // An unaccounted-for throw here used to only reach the server console —
-      // from the phone, that reads exactly like a dropped message, with no
-      // reason to retry or report it. A generic reply at least says something
-      // broke, on top of the same log line for whoever can actually fix it.
       return handler.handle(msg).catch((e) => {
         log.error(e.stack ?? e.message)
         avisar('Deu um erro inesperado processando sua mensagem. Tenta de novo.').catch(() => {})
@@ -85,12 +76,6 @@ async function main() {
   const relayDb = openDb(config.dbPath)
   const tarefas = createTasks({ db: relayDb, timezone: config.timezone })
 
-  // Retention has to hold on a process that stays up for weeks, so the sweep
-  // runs on a clock and not only here. The bot's files age out; the personal
-  // archive is held under its quota instead. Either way, a file a draft or a
-  // scheduled message still points at stays — read straight from the outbox,
-  // so that holds even when the personal account did not come up this time.
-  // Only counts are logged: a file name can carry a contact's name.
   const anexos = createOutbox({ db: relayDb })
   let varrendo = false
   const varrerMidia = async () => {
@@ -134,9 +119,21 @@ async function main() {
   const avisar = (texto) => bot.sendText(config.authorizedNumber, texto)
 
   // One rewrite into formal Portuguese, for everything that goes out through
-  // the bot: relayed answers and drafts approved with /bot.
+  // the bot: relayed answers and drafts approved with /bot. Runs toolless and
+  // ephemeral through the Agent SDK.
   const formalizarComClaude = async (prompt) => {
-    const r = await runClaude({ bin: config.claudeBin, cwd: dirFormal, prompt, timeoutMs: FORMALIZAR_TIMEOUT_MS })
+    const r = await oneShotClaude({
+      bin: config.claudeBin,
+      cwd: dirFormal,
+      prompt,
+      model: config.wppModel,
+      timeoutMs: FORMALIZAR_TIMEOUT_MS,
+      tools: [],
+      settingSources: [],
+      strictMcpConfig: true,
+      permissionMode: 'dontAsk',
+      maxTurns: 1,
+    })
     if (!r.ok) throw new Error(r.error ?? 'o claude falhou sem descrição')
     return r.text
   }
@@ -144,9 +141,20 @@ async function main() {
   // Triage and small talk read a stranger's words, so this one runs with no
   // tools at all: it can produce text and nothing else.
   const triagemComClaude = async (prompt) => {
-    const r = await execCli(config.claudeBin, ['-p', '--model', config.triageModel, '--tools', '', '--setting-sources', 'project', '--strict-mcp-config', prompt], { cwd: dirFormal, timeoutMs: config.triageTimeoutMs })
-    if (r.code !== 0) throw new Error(r.timedOut ? 'tempo esgotado' : (String(r.stderr ?? '').trim().slice(0, 200) || `código ${r.code}`))
-    return r.stdout
+    const r = await oneShotClaude({
+      bin: config.claudeBin,
+      cwd: dirFormal,
+      prompt,
+      model: config.triageModel,
+      timeoutMs: config.triageTimeoutMs,
+      tools: [],
+      settingSources: [],
+      strictMcpConfig: true,
+      permissionMode: 'dontAsk',
+      maxTurns: 1,
+    })
+    if (!r.ok) throw new Error(r.timedOut ? 'tempo esgotado' : (String(r.error ?? '').trim().slice(0, 200) || 'falha na triagem'))
+    return r.text
   }
 
   relay = createRelay({
@@ -164,6 +172,7 @@ async function main() {
     requesters: config.prReviewers,
     owners: config.prReviewOwners,
     exec: execCli,
+    askClaude: oneShotClaude,
     claudeBin: config.claudeBin,
     model: config.reviewModel,
     projectsDir: config.reviewProjectsDir,
@@ -191,9 +200,6 @@ async function main() {
     log.warn('conta pessoal configurada mas não pareada — rode `npm run pair:me`.')
   }
 
-  // The bot is the half that must never go down. If the personal account fails
-  // to come up, its commands say so and everything else keeps working: losing
-  // the whole daemon over the optional half is far worse than losing the half.
   if (pessoal) {
     try {
       await pessoal.me.connect()
@@ -208,18 +214,14 @@ async function main() {
   }
 
   handler = createHandler({
-    // Answering inside a session he opened himself, by typing into it.
-    runAttached: createAttachedRunner({ bin: config.claudeBin, log }),
     classify: classificadorClaude({ bin: config.claudeBin, model: config.intentModel, cwd: dirFormal, timeoutMs: config.intentTimeoutMs }),
     log,
     sessions,
     run,
-    attach: attachClaude,
     transcribe,
     reply: avisar,
     replyFile: (documento) => whatsapp.sendDocument(config.authorizedNumber, documento),
     config,
-    listAgents,
     relay,
     wpp: pessoal && {
       outbox: pessoal.outbox,
@@ -235,8 +237,6 @@ async function main() {
     },
   })
 
-  // A run killed with the process never answered. Now that the request survives
-  // in the state file, boot is where that debt gets paid.
   await handler.recuperar().catch((e) => log.error(e.stack ?? e.message))
 
   const api = createApi({
@@ -253,16 +253,9 @@ async function main() {
         await avisar(formatDirect(job, config.timezone))
       }
       : null,
-    // Rebuilding the request as `/wpp <pedido>` and handing it to the same
-    // handler is what makes the HTTP route and the typed command the same
-    // thing: one implementation, one set of instructions, no way to drift. It
-    // also pins the command — a caller cannot reach `/ok` or another session.
     onWpp: pessoal
       ? (pedido) => { handler.handle(`/wpp ${pedido}`).catch((e) => log.error(e.stack ?? e.message)) }
       : null,
-    // The butler's hands: it hands work to a project session the same way a
-    // typed `@sessão` does, so the reply reaches the owner labelled with that
-    // session's name, on that session's own clock.
     onDispatch: ({ session, prompt, cwd }) => handler.despacharDeFora({ session, prompt, cwd }),
     onUndo: pessoal ? () => pessoal.wpp.undo() : null,
     tasks: pessoal ? tarefas : null,
@@ -273,8 +266,6 @@ async function main() {
     mediaDir: config.mediaDir,
   })
 
-  // The hour arriving is the only thing that starts a task; a run that throws
-  // must not take the timer with it, or one bad task silently ends all of them.
   const relogioTarefas = pessoal
     ? setInterval(() => {
       for (const tarefa of tarefas.due()) {
@@ -286,26 +277,14 @@ async function main() {
     : null
   relogioTarefas?.unref?.()
 
-  // A session finishes something it had handed to a background agent and says
-  // so minutes after the turn ended. Nobody is reading then, so that answer
-  // used to sit in the session until he asked about it again.
-  const vigia = createWatcher({
-    sessions,
-    enviar: (nome, texto) => handler.avisarDaSessao(nome, texto),
-    log,
-  })
   const relogioMidia = setInterval(varrerMidia, VARREDURA_MIDIA_MS)
   relogioMidia.unref?.()
-
-  const relogioVigia = setInterval(() => {
-    vigia.passar().catch((e) => log.debug?.(`[vigia] ${e.message ?? e}`))
-  }, VIGIA_INTERVALO_MS)
-  relogioVigia.unref?.()
 
   for (const sinal of ['SIGINT', 'SIGTERM']) {
     process.on(sinal, async () => {
       log.info(`recebi ${sinal}, encerrando`)
       if (relogioTarefas) clearInterval(relogioTarefas)
+      clearInterval(relogioMidia)
       pessoal?.scheduler.stop()
       pessoal?.db.close()
       await api.close().catch(() => {})

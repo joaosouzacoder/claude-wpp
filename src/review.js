@@ -1,6 +1,7 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 import { sameNumber, senderNumber } from './numbers.js'
+import { oneShotClaude } from './claude.js'
 
 // Pull request reviews on request, for the few people the owner named, done
 // the way the owner's own review session does them.
@@ -12,13 +13,14 @@ import { sameNumber, senderNumber } from './numbers.js'
 // The PR is someone else's text, and the model reading it never runs a
 // command. When the owner has a clone of the repository (or of the one it was
 // copied from) under `projectsDir`, the PR's head is checked out into a
-// throwaway worktree and the review runs inside it in `claude --restricted`:
-// Read, Grep and Glob only, confined to that worktree, secret-looking files
-// denied, no MCP servers and none of the owner's settings or hooks. The
-// repository's CLAUDE.md / AGENTS.md (from the base branch, not the PR), the
-// owner's checklist for that GitHub owner and the project's AI Memory pages
-// are fetched here, scoped to that one project, and handed over as text.
-// Without a clone the model gets no tools at all.
+// throwaway worktree and the review runs inside it through the Agent SDK with
+// Read, Grep and Glob only, a PreToolUse hook confining every path (resolved
+// through symlinks) to that worktree and denying secret-looking files, no MCP
+// servers and none of the owner's settings or hooks. The repository's
+// CLAUDE.md / AGENTS.md (from the base branch, not the PR), the owner's
+// checklist for that GitHub owner and the project's AI Memory pages are
+// fetched here, scoped to that one project, and handed over as text. Without a
+// clone the model gets no tools at all.
 //
 // The review is one COMMENT. A merge into `mergeBase` follows only when every
 // one of these holds, checked here and not taken from the model's word alone:
@@ -54,6 +56,10 @@ const CI_INTERVALO_MS = 30_000
 // request is refused instead of queued.
 const MAX_PENDENTES = 5
 
+export const FERRAMENTAS_REVISAO = ['Read', 'Grep', 'Glob']
+const FERRAMENTAS_REVISAO_SET = new Set(FERRAMENTAS_REVISAO)
+const MAX_TURNS_REVISAO = 40
+
 // Inside the checkout, still never readable: where credentials tend to live.
 export const NEGADOS = [
   'Read(**/.env*)', 'Read(**/*.pem)', 'Read(**/*.key)', 'Read(**/*.p12)', 'Read(**/*.pfx)',
@@ -61,6 +67,102 @@ export const NEGADOS = [
   'Read(**/*.tfvars)', 'Read(**/*.tfstate*)', 'Read(**/*credentials*)', 'Read(**/*secret*)',
   'Read(**/.git/config)',
 ]
+
+const PADROES_ARQUIVO_SENSIVEL = [
+  /^\.env(\.|$)/i,
+  /\.(pem|key|p12|pfx|tfvars)$/i,
+  /\.tfstate(\.|$)/i,
+  /^id_(rsa|ed25519)/i,
+  /^\.(npmrc|netrc)$/i,
+  /credentials/i,
+  /secret/i,
+]
+
+export function caminhoSensivel(caminho) {
+  const normalizado = String(caminho ?? '').replace(/\\/g, '/')
+  if (!normalizado) return false
+  if (/(^|\/)\.git\/config$/i.test(normalizado)) return true
+  const partes = normalizado.split('/').filter(Boolean)
+  const ultimo = basename(normalizado)
+  if (PADROES_ARQUIVO_SENSIVEL.some((re) => re.test(ultimo))) return true
+  return partes.some((p) => /^\.env(\.|$)/i.test(p) || /credentials|secret/i.test(p))
+}
+
+function resolverComSymlinks(caminho) {
+  try {
+    return realpathSync(caminho)
+  } catch {
+    // Target does not exist yet (or broken symlink): walk up to the nearest
+    // existing ancestor so a symlink parent escaping the worktree is still caught.
+    const faltando = []
+    let atual = resolve(caminho)
+    while (true) {
+      const pai = dirname(atual)
+      if (pai === atual) return resolve(caminho)
+      faltando.unshift(basename(atual))
+      atual = pai
+      try {
+        return join(realpathSync(atual), ...faltando)
+      } catch {}
+    }
+  }
+}
+
+export function dentroDaRaiz(raiz, alvo) {
+  if (!raiz || typeof alvo !== 'string' || !alvo.trim()) return false
+  let raizReal
+  try {
+    raizReal = realpathSync(raiz)
+  } catch {
+    raizReal = resolve(raiz)
+  }
+  const candidato = resolve(raizReal, alvo)
+  const alvoReal = resolverComSymlinks(candidato)
+  return alvoReal === raizReal || alvoReal.startsWith(raizReal + sep)
+}
+
+// PreToolUse hook enforcing read-only worktree confinement and secret denials
+// in JavaScript on every tool invocation, regardless of CLI permission defaults.
+export function criarGuardaDeRevisao(raiz) {
+  const negar = (motivo) => ({
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: motivo,
+    },
+  })
+  const permitir = () => ({
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'allow',
+    },
+  })
+
+  return async (input) => {
+    const tool = input?.tool_name
+    const args = input?.tool_input ?? {}
+    if (!FERRAMENTAS_REVISAO_SET.has(tool)) return negar(`ferramenta ${tool ?? '?'} não permitida na revisão`)
+
+    if (tool === 'Read') {
+      if (typeof args.file_path !== 'string' || !args.file_path.trim()) return negar('file_path obrigatório')
+      if (!dentroDaRaiz(raiz, args.file_path)) return negar('leitura fora do worktree do PR')
+      const resolvido = resolverComSymlinks(resolve(raiz, args.file_path))
+      if (caminhoSensivel(args.file_path) || caminhoSensivel(resolvido)) return negar('arquivo sensível bloqueado na revisão')
+      return permitir()
+    }
+
+    if (args.path != null && args.path !== '') {
+      if (typeof args.path !== 'string' || !dentroDaRaiz(raiz, args.path)) return negar('busca fora do worktree do PR')
+      const resolvido = resolverComSymlinks(resolve(raiz, args.path))
+      if (caminhoSensivel(args.path) || caminhoSensivel(resolvido)) return negar('caminho sensível bloqueado na revisão')
+    }
+    const padrao = tool === 'Glob' ? args.pattern : args.glob
+    if (typeof padrao === 'string' && (/(^|[/\\])\.\.([/\\]|$)/.test(padrao) || caminhoSensivel(padrao))) {
+      return negar('padrão bloqueado na revisão')
+    }
+    return permitir()
+  }
+}
 // A review that contains one of these is not posted.
 const SEGREDOS = [
   /AKIA[0-9A-Z]{16}/,
@@ -292,13 +394,14 @@ export function promptRevisao({ pr, diff, assistente, contexto = null, rodada = 
   ].join('\n')
 }
 
-// `gh`, `git` and `claude` are all called through `exec(bin, args, { input,
-// timeoutMs })` (claude.js's execCli): an argument list, never a shell line,
-// so nothing in the message or the PR can become a command.
+// `gh`, `git` and `ai-memory` are called through `exec(bin, args, { input,
+// timeoutMs })` (claude.js's execCli): an argument list, never a shell line.
+// Claude runs through the Agent SDK (`askClaude`).
 export function createReviewer({
   requesters = [],
   owners = [],
   exec,
+  askClaude = oneShotClaude,
   ghBin = 'gh',
   gitBin = 'git',
   memoryBin = 'ai-memory',
@@ -614,17 +717,24 @@ export function createReviewer({
       const diff = contexto?.worktree?.diff ?? await baixarDiff(pedido)
       const ondeRoda = contexto?.worktree ? contexto.worktree.dir : contexto?.clone?.dir
       log.info?.(`[review] ${pedido.chave}: revisão ${anteriores.length + 1}/${maxPorPr}${rodada ? ' (incremental)' : ''}, CI ${ci.estado}, ${ondeRoda ? `em ${ondeRoda}${contexto.worktree ? ' (worktree do PR)' : ''}${contexto.clone.mesmoRepo ? '' : ` via ${contexto.clone.repo.owner}/${contexto.clone.repo.repo}`}` : 'sem clone, sem ferramentas'}, regras ${contexto?.regras ? 'sim' : 'não'}, roteiro ${contexto?.roteiro ? 'sim' : 'não'}, memórias ${contexto?.memorias ? 'sim' : 'não'}.`)
-      const args = ondeRoda
-        ? ['-p', '--model', model, '--restricted', '--strict-mcp-config', '--tools', 'Read,Grep,Glob', '--disallowedTools', ...NEGADOS]
-        : ['-p', '--model', model, '--tools', '', '--setting-sources', 'project', '--strict-mcp-config']
-      const r = await exec(claudeBin, args, {
+      const prompt = promptRevisao({ pr, diff, assistente, contexto, rodada, ci, mergeBase })
+      const r = await askClaude({
+        bin: claudeBin,
         cwd: ondeRoda ?? cwd,
+        prompt,
+        model,
         timeoutMs,
-        input: promptRevisao({ pr, diff, assistente, contexto, rodada, ci, mergeBase }),
+        tools: ondeRoda ? FERRAMENTAS_REVISAO : [],
+        disallowedTools: ondeRoda ? NEGADOS : [],
+        settingSources: [],
+        strictMcpConfig: true,
+        permissionMode: 'dontAsk',
+        maxTurns: ondeRoda ? MAX_TURNS_REVISAO : 1,
+        hooks: ondeRoda ? { PreToolUse: [{ hooks: [criarGuardaDeRevisao(ondeRoda)] }] } : null,
       })
-      if (r.code !== 0) throw new Error(r.timedOut ? 'a revisão passou do tempo' : `claude: ${String(r.stderr ?? '').trim().slice(0, 200) || `código ${r.code}`}`)
+      if (!r.ok) throw new Error(r.timedOut ? 'a revisão passou do tempo' : `claude: ${String(r.error ?? '').trim().slice(0, 200) || 'falhou sem descrição'}`)
 
-      const { texto, veredito, limpo } = lerVeredito(semAssinatura(r.stdout, assistente))
+      const { texto, veredito, limpo } = lerVeredito(semAssinatura(r.text, assistente))
       const revisao = semAssinatura(texto, assistente)
       if (!revisao) throw new Error('a revisão veio vazia')
       if (pareceSegredo(revisao)) throw new Error('a revisão saiu com algo que parece credencial; não postei')

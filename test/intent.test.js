@@ -47,21 +47,26 @@ test('createIntent drops a guessed draft number', async () => {
   assert.equal(await interpretar({ texto: 'joga fora o rascunho', pendentes: [{ id: 28 }, { id: 31 }] }), null)
 })
 
-test('classificadorClaude runs claude -p and fails on a non-zero exit or timeout', async () => {
+test('classificadorClaude runs an ephemeral toolless SDK query and fails on error or timeout', async () => {
   const chamadas = []
   const ok = classificadorClaude({
     bin: 'claude', model: 'haiku', cwd: '/tmp', timeoutMs: 1000,
-    exec: async (bin, args, opts) => { chamadas.push({ bin, args, opts }); return { code: 0, stdout: '/ls\n', stderr: '' } },
+    ask: async (opts) => { chamadas.push(opts); return { ok: true, text: '/ls\n', error: null, timedOut: false } },
   })
   assert.equal(await ok('prompt'), '/ls\n')
   assert.equal(chamadas[0].bin, 'claude')
-  assert.deepEqual(chamadas[0].args.slice(0, 3), ['-p', '--model', 'haiku'])
-  assert.equal(chamadas[0].args.at(-1), 'prompt')
-  assert.deepEqual(chamadas[0].opts, { cwd: '/tmp', timeoutMs: 1000 })
+  assert.equal(chamadas[0].model, 'haiku')
+  assert.equal(chamadas[0].cwd, '/tmp')
+  assert.equal(chamadas[0].timeoutMs, 1000)
+  assert.equal(chamadas[0].prompt, 'prompt')
+  assert.deepEqual(chamadas[0].tools, [])
+  assert.deepEqual(chamadas[0].settingSources, [])
+  assert.equal(chamadas[0].strictMcpConfig, true)
+  assert.equal(chamadas[0].maxTurns, 1)
 
-  const falha = classificadorClaude({ bin: 'claude', model: 'haiku', cwd: '/tmp', timeoutMs: 1000, exec: async () => ({ code: 1, stdout: '', stderr: 'not logged in' }) })
+  const falha = classificadorClaude({ bin: 'claude', model: 'haiku', cwd: '/tmp', timeoutMs: 1000, ask: async () => ({ ok: false, text: '', error: 'not logged in', timedOut: false }) })
   await assert.rejects(falha('prompt'), /not logged in/)
-  const lento = classificadorClaude({ bin: 'claude', model: 'haiku', cwd: '/tmp', timeoutMs: 1000, exec: async () => ({ code: null, stdout: '', stderr: '', timedOut: true }) })
+  const lento = classificadorClaude({ bin: 'claude', model: 'haiku', cwd: '/tmp', timeoutMs: 1000, ask: async () => ({ ok: false, text: '', error: 'tempo esgotado', timedOut: true }) })
   await assert.rejects(lento('prompt'), /tempo esgotado/)
 })
 

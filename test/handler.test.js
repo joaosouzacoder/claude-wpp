@@ -137,117 +137,18 @@ test('/ls lista as sessões marcando a ativa', async () => {
   assert.match(ditos.at(-1), /\*/)
 })
 
-test('/manuais lista sessões do host que o bot não conhece', async () => {
-  const { handler, ditos, dir } = montar({
-    listAgents: async () => [
-      { sessionId: 'sid-manual', name: 'caws', cwd: dir, status: 'idle', kind: 'interactive' },
-      { sessionId: 'sid-bg', name: 'algo', cwd: dir, status: 'busy', kind: 'background' },
-    ],
+test('ignora redelivery duplicada com o mesmo wa_id', async () => {
+  let execucoes = 0
+  const { handler } = montar({
+    run: async () => {
+      execucoes += 1
+      return { ok: true, text: 'ok', sessionId: 'sid-1', error: null }
+    },
   })
-  await handler.handle('/manuais')
-  assert.match(ditos.at(-1), /1\. caws/)
-  assert.match(ditos.at(-1), /interativa/)
-  assert.match(ditos.at(-1), /2\. algo/)
-  assert.match(ditos.at(-1), /background/)
-})
-
-test('/manuais avisa quando uma sessão já saiu de vez (state done, sem status)', async () => {
-  const { handler, ditos, dir } = montar({
-    listAgents: async () => [{ sessionId: 'sid-morta', name: 'caws', cwd: dir, state: 'done', kind: 'background' }],
-  })
-  await handler.handle('/manuais')
-  assert.match(ditos.at(-1), /done/)
-  assert.match(ditos.at(-1), /pode travar/)
-})
-
-test('/manuais não repete uma sessão que o bot já rastreia', async () => {
-  const { handler, sessions, ditos, dir } = montar({
-    run: async () => ({ ok: true, text: 'ok', sessionId: 'sid-do-bot', error: null }),
-    listAgents: async () => [
-      { sessionId: 'sid-do-bot', name: 's1', cwd: dir, status: 'idle', kind: 'background' },
-      { sessionId: 'sid-fora', name: 'outra', cwd: dir, status: 'idle', kind: 'interactive' },
-    ],
-  })
-  await handler.handle('oi')
-  assert.equal(sessions.active().claudeSessionId, 'sid-do-bot')
-  await handler.handle('/manuais')
-  assert.doesNotMatch(ditos.at(-1), /s1/)
-  assert.match(ditos.at(-1), /outra/)
-})
-
-test('/manuais sem nenhuma sessão fora do bot avisa em vez de mandar lista vazia', async () => {
-  const { handler, ditos } = montar({ listAgents: async () => [] })
-  await handler.handle('/manuais')
-  assert.match(ditos.at(-1), /nenhuma sessão/i)
-})
-
-test('/manuais sem suporte a listAgents explica em vez de quebrar', async () => {
-  const { handler, ditos } = montar({ listAgents: null })
-  await handler.handle('/manuais')
-  assert.match(ditos.at(-1), /não consigo/i)
-})
-
-test('/importar registra a sessão da lista e ativa', async () => {
-  const { handler, sessions, ditos, dir } = montar({
-    listAgents: async () => [{ sessionId: 'sid-manual', name: 'caws', cwd: dir, status: 'idle', kind: 'interactive' }],
-  })
-  await handler.handle('/manuais')
-  await handler.handle('/importar 1 caws')
-  assert.equal(sessions.get('caws').claudeSessionId, 'sid-manual')
-  assert.equal(sessions.active().name, 'caws')
-  assert.match(ditos.at(-1), /importada/)
-})
-
-test('/importar sem nome mantém o nome que a sessão já tinha', async () => {
-  const { handler, sessions, dir } = montar({
-    listAgents: async () => [{ sessionId: 'sid-manual', name: 'caws', cwd: dir, status: 'idle', kind: 'interactive' }],
-  })
-  await handler.handle('/manuais')
-  await handler.handle('/importar 1')
-  assert.equal(sessions.get('caws').claudeSessionId, 'sid-manual')
-})
-
-test('/importar sem nome sanitiza um nome de sessão que não seria válido como está', async () => {
-  const { handler, sessions, dir } = montar({
-    listAgents: async () => [{ sessionId: 'sid-manual', name: 'claude-wpp agent migration!', cwd: dir, status: 'idle', kind: 'background' }],
-  })
-  await handler.handle('/manuais')
-  await handler.handle('/importar 1')
-  assert.equal(sessions.get('claude-wpp-agent-migrati')?.claudeSessionId, 'sid-manual')
-})
-
-test('/importar sem nome e sem nome aproveitável cai no automático, igual /new', async () => {
-  const { handler, sessions, dir } = montar({
-    listAgents: async () => [{ sessionId: 'sid-manual', name: null, cwd: dir, status: 'idle', kind: 'background' }],
-  })
-  await handler.handle('/manuais')
-  await handler.handle('/importar 1')
-  assert.equal(sessions.get('s1').claudeSessionId, 'sid-manual')
-})
-
-test('/importar com número que não existe explica em vez de quebrar', async () => {
-  const { handler, ditos, dir } = montar({
-    listAgents: async () => [{ sessionId: 'sid-manual', name: 'caws', cwd: dir, status: 'idle', kind: 'interactive' }],
-  })
-  await handler.handle('/manuais')
-  await handler.handle('/importar 9')
-  assert.match(ditos.at(-1), /não achei/i)
-})
-
-test('/importar sem /manuais antes explica em vez de quebrar', async () => {
-  const { handler, ditos } = montar()
-  await handler.handle('/importar 1')
-  assert.match(ditos.at(-1), /não achei/i)
-})
-
-test('/importar com nome que já existe devolve o erro do sessions.create', async () => {
-  const { handler, ditos, dir } = montar({
-    listAgents: async () => [{ sessionId: 'sid-manual', name: 'caws', cwd: dir, status: 'idle', kind: 'interactive' }],
-  })
-  await handler.handle(`/new ${dir} caws`)
-  await handler.handle('/manuais')
-  await handler.handle('/importar 1 caws')
-  assert.match(ditos.at(-1), /já existe/)
+  const msg = { text: 'oi', media: null, raw: { key: { id: 'WA-DUP-1' } } }
+  await handler.handle(msg)
+  await handler.handle(msg)
+  assert.equal(execucoes, 1)
 })
 
 test('/use troca a ativa', async () => {
@@ -965,14 +866,14 @@ test('reply() falhando ao entregar a resposta final não trava a fila atrás del
   assert.deepEqual(processados, ['primeira', 'segunda'], 'segunda roda mesmo com a entrega da resposta de primeira falhando')
 })
 
-test('o agente que segura o turno vai para o disco assim que é conhecido, antes do turno acabar', async () => {
+test('o sessionId anunciado no init vai para o disco assim que é conhecido, antes do turno acabar', async () => {
   let liberar
   const espera = new Promise((r) => { liberar = r })
   let disparou
   const disparado = new Promise((r) => { disparou = r })
   const { handler, dir } = montar({
     run: async ({ onDispatch }) => {
-      onDispatch({ bgId: 'abc12345', sessionId: 'sid-novo' })
+      onDispatch({ sessionId: 'sid-novo' })
       disparou()
       await espera
       return { ok: true, text: 'fim', sessionId: 'sid-novo', error: null }
@@ -984,71 +885,11 @@ test('o agente que segura o turno vai para o disco assim que é conhecido, antes
   // What a restart would find: a fresh process reading the same state file.
   const depois = createSessions({ store: createStore(join(dir, 'state.json')), defaultCwd: dir })
   const s = depois.list()[0]
-  assert.equal(s.pending.bgId, 'abc12345')
   assert.equal(s.pending.sessionId, 'sid-novo')
   assert.equal(s.claudeSessionId, 'sid-novo', 'uma sessão nova já sabe seu id antes de o turno terminar')
 
   liberar()
   await turno
-})
-
-test('recuperar() reanexa ao agente que ainda está rodando em vez de oferecer /retomar', async () => {
-  const anexados = []
-  const { handler, sessions, ditos, dir } = montar({
-    listAgents: async () => [{ id: 'abc12345', sessionId: 'sid-1', status: 'busy' }],
-    attach: async (opcoes) => {
-      anexados.push(opcoes)
-      return { ok: true, text: 'terminou depois do restart', sessionId: 'sid-1', error: null }
-    },
-    run: async () => { throw new Error('não pode re-executar o pedido') },
-  })
-  sessions.create({ cwd: dir, name: 'api' })
-  sessions.beginRun('api', 'aquele pedido longo')
-  sessions.markDispatched('api', { bgId: 'abc12345', sessionId: 'sid-1' })
-  const { startedAt } = sessions.get('api').pending
-
-  await handler.recuperar()
-  while (sessions.get('api').busy) await new Promise((r) => setImmediate(r))
-
-  assert.equal(anexados.length, 1)
-  assert.equal(anexados[0].bgId, 'abc12345')
-  assert.equal(anexados[0].sessionId, 'sid-1')
-  assert.equal(anexados[0].sentAt, startedAt)
-  const tudo = ditos.join('\n')
-  assert.match(tudo, /continua rodando/)
-  assert.match(tudo, /terminou depois do restart/)
-  assert.doesNotMatch(tudo, /\/retomar/)
-  assert.equal(sessions.get('api').pending, null)
-})
-
-test('recuperar() com o agente já fora da lista cai no aviso de /retomar de sempre', async () => {
-  let anexou = false
-  const { handler, sessions, ditos, dir } = montar({
-    listAgents: async () => [],
-    attach: async () => { anexou = true; return { ok: true, text: '', sessionId: null, error: null } },
-  })
-  sessions.create({ cwd: dir, name: 'api' })
-  sessions.beginRun('api', 'aquele pedido longo')
-  sessions.markDispatched('api', { bgId: 'abc12345', sessionId: 'sid-1' })
-
-  await handler.recuperar()
-  assert.equal(anexou, false)
-  assert.match(ditos.join('\n'), /\/retomar api/)
-})
-
-test('recuperar() não confia numa listagem que falhou: pergunta em vez de reanexar', async () => {
-  let anexou = false
-  const { handler, sessions, ditos, dir } = montar({
-    listAgents: async () => { throw new Error('claude agents fora do ar') },
-    attach: async () => { anexou = true; return { ok: true, text: '', sessionId: null, error: null } },
-  })
-  sessions.create({ cwd: dir, name: 'api' })
-  sessions.beginRun('api', 'aquele pedido longo')
-  sessions.markDispatched('api', { bgId: 'abc12345', sessionId: 'sid-1' })
-
-  await handler.recuperar()
-  assert.equal(anexou, false)
-  assert.match(ditos.join('\n'), /\/retomar api/)
 })
 
 test('resposta longa vai como anexo com a prévia na legenda, não como uma fila de balões', async () => {
@@ -1465,194 +1306,4 @@ test('a sessão do wpp é refeita quando as instruções do agente mudam', async
   utimesSync(join(dir, 'CLAUDE.md'), daquiAPouco, daquiAPouco)
   await handler.handle('/wpp segunda')
   assert.notEqual(sessions.get('wpp').createdAt, antes, 'devia ter recriado a sessão')
-})
-
-// A session he started himself, outside the bot, as `claude agents` lists it.
-const noHost = (nome, id, extra = {}) => ({ name: nome, sessionId: id, id: `ag-${id}`, cwd: tmpdir(), kind: 'background', status: 'idle', ...extra })
-
-test('@nome usa a sessão que ELE abriu no host, não a homônima do bot', async () => {
-  const { handler, sessions, ditos, pedidos } = montarComWpp({
-    listAgents: async () => [noHost('infra', 'DELE-1')],
-    run: async ({ sessionId }) => ({ ok: true, text: 'ok', sessionId: sessionId ?? 'novo', error: null }),
-  })
-  await handler.handle('/new ~ infra')
-  sessions.get('infra').claudeSessionId = 'DO-BOT'
-
-  await handler.handle('@infra roda os testes')
-
-  assert.equal(sessions.get('infra').claudeSessionId, 'DELE-1', 'o nome passou a apontar para a dele')
-  assert.equal(sessions.get('infra').cwd, tmpdir())
-  assert.ok(ditos.some((t) => /passei a usar a sua sessão infra/.test(t)))
-  assert.equal(ditos.at(-1), '[infra] ok', 'e o pedido foi para ela')
-  void pedidos
-})
-
-test('e continua apontada para ela, sem repetir o aviso', async () => {
-  const { handler, sessions, ditos } = montarComWpp({
-    listAgents: async () => [noHost('infra', 'DELE-1')],
-    run: async ({ sessionId }) => ({ ok: true, text: 'ok', sessionId: sessionId ?? 'novo', error: null }),
-  })
-  await handler.handle('@infra oi')
-  const avisos = ditos.filter((t) => /passei a usar/.test(t)).length
-  await handler.handle('@infra de novo')
-
-  assert.equal(sessions.get('infra').claudeSessionId, 'DELE-1')
-  assert.equal(ditos.filter((t) => /passei a usar/.test(t)).length, avisos, 'avisou uma vez só')
-})
-
-test('sessão do host já rastreada pelo bot não é readotada', async () => {
-  const { handler, sessions, ditos } = montarComWpp({
-    listAgents: async () => [noHost('infra', 'DELE-1')],
-    run: async ({ sessionId }) => ({ ok: true, text: 'ok', sessionId: sessionId ?? 'novo', error: null }),
-  })
-  await handler.handle('@infra oi')
-  ditos.length = 0
-  await handler.handle('@infra e aí')
-  assert.equal(sessions.get('infra').claudeSessionId, 'DELE-1')
-  assert.ok(!ditos.some((t) => /passei a usar/.test(t)))
-})
-
-test('duas sessões com o mesmo nome: pergunta em vez de escolher uma', async () => {
-  const { handler, ditos, pedidos } = montarComWpp({
-    listAgents: async () => [noHost('infra', 'A'), { ...noHost('infra', 'B'), cwd: homedir() }],
-  })
-  const antes = pedidos.length
-  await handler.handle('@infra roda os testes')
-
-  assert.match(ditos.at(-1), /mais de uma sessão chamada infra/)
-  assert.match(ditos.at(-1), new RegExp(tmpdir()))
-  assert.equal(pedidos.length, antes, 'e não despachou para nenhuma')
-})
-
-test('sessão do host encerrada é ignorada; vale a do bot', async () => {
-  const { handler, sessions, ditos } = montarComWpp({
-    listAgents: async () => [noHost('infra', 'MORTA', { status: undefined, state: 'done' })],
-    run: async ({ sessionId }) => ({ ok: true, text: 'ok', sessionId: sessionId ?? 'novo', error: null }),
-  })
-  await handler.handle('/new ~ infra')
-  sessions.get('infra').claudeSessionId = 'DO-BOT'
-  await handler.handle('@infra oi')
-
-  assert.equal(sessions.get('infra').claudeSessionId, 'DO-BOT')
-  assert.equal(ditos.at(-1), '[infra] ok')
-})
-
-test('o despacho do Claudinei resolve o nome do mesmo jeito', async () => {
-  const { handler, sessions } = montarComWpp({ listAgents: async () => [noHost('infra', 'DELE-1')] })
-  await handler.handle('/new ~ infra')
-  sessions.get('infra').claudeSessionId = 'DO-BOT'
-
-  const r = await handler.despacharDeFora({ session: 'infra', prompt: 'sobe o risk-manager' })
-  assert.equal(r.ok, true)
-  assert.equal(sessions.get('infra').claudeSessionId, 'DELE-1')
-})
-
-test('retomar bifurca a conversa, e o nome não volta a adotar a original', async () => {
-  // Claude Code files a resumed conversation under a brand-new id. Without
-  // remembering where the name came from, the next message would adopt the
-  // original again and fork from the same point, losing the exchange between.
-  const { handler, sessions, ditos } = montarComWpp({
-    listAgents: async () => [noHost('infra', 'DELE-1')],
-    run: async () => ({ ok: true, text: 'ok', sessionId: 'BIFURCADA', error: null }),
-  })
-
-  await handler.handle('@infra oi')
-  assert.equal(sessions.get('infra').claudeSessionId, 'BIFURCADA', 'o claude bifurcou')
-  assert.equal(sessions.get('infra').adotadaDe, 'DELE-1', 'mas lembramos de onde veio')
-
-  ditos.length = 0
-  await handler.handle('@infra e aí')
-  assert.equal(sessions.get('infra').claudeSessionId, 'BIFURCADA', 'seguiu na mesma conversa')
-  assert.ok(!ditos.some((t) => /passei a usar/.test(t)))
-})
-
-test('numa sessão dele, o agente do bot roda com nome próprio e fica listado', async () => {
-  const opcoes = []
-  const { handler, sessions } = montarComWpp({
-    listAgents: async () => [noHost('infra', 'DELE-1')],
-    run: async (o) => { opcoes.push(o); return { ok: true, text: 'ok', sessionId: o.sessionId ?? 'novo', error: null } },
-  })
-  await handler.handle('@infra oi')
-
-  assert.equal(opcoes.at(-1).name, 'infra-wpp', 'o agente do bot não usa o nome da sessão dele')
-  assert.equal(opcoes.at(-1).manterEntrada, true)
-  assert.deepEqual(opcoes.at(-1).preservar, ['DELE-1'])
-  assert.equal(sessions.get('infra').adotadaDe, 'DELE-1')
-})
-
-test('numa sessão criada pelo próprio bot, nada disso se aplica', async () => {
-  const opcoes = []
-  const { handler } = montarComWpp({
-    listAgents: async () => [],
-    run: async (o) => { opcoes.push(o); return { ok: true, text: 'ok', sessionId: 'sid', error: null } },
-  })
-  await handler.handle('/new ~ minha')
-  await handler.handle('@minha oi')
-
-  assert.equal(opcoes.at(-1).name, 'minha')
-  assert.notEqual(opcoes.at(-1).manterEntrada, true)
-  assert.deepEqual(opcoes.at(-1).preservar, [])
-})
-
-test('numa sessão dele, o turno acontece DENTRO dela, sem bifurcar', async () => {
-  const dentro = []
-  const foraDela = []
-  const { handler, ditos, sessions } = montarComWpp({
-    listAgents: async () => [noHost('infra', 'DELE-1')],
-    runAttached: async (o) => { dentro.push(o); return { ok: true, text: 'respondi na sua sessão', sessionId: o.sessionId, error: null } },
-    run: async (o) => { foraDela.push(o); return { ok: true, text: 'ok', sessionId: 'nova', error: null } },
-  })
-
-  await handler.handle('@infra roda os testes')
-
-  assert.equal(dentro.length, 1, 'foi por dentro')
-  assert.equal(dentro[0].agentId, 'ag-DELE-1', 'com o id do agente dele, que é o que o attach usa')
-  assert.equal(dentro[0].prompt, 'roda os testes')
-  assert.deepEqual(foraDela, [], 'e não disparou nada por fora')
-  assert.equal(ditos.at(-1), '[infra] respondi na sua sessão')
-  assert.equal(sessions.get('infra').claudeSessionId, 'DELE-1', 'a conversa dele continua sendo a conversa')
-})
-
-test('se não der para entrar na sessão dele, cai no caminho normal em vez de perder a mensagem', async () => {
-  const foraDela = []
-  const { handler, ditos } = montarComWpp({
-    listAgents: async () => [noHost('infra', 'DELE-1')],
-    runAttached: async () => ({ ok: false, text: '', sessionId: null, error: 'tmux não está instalado aqui', podeCair: true }),
-    run: async (o) => { foraDela.push(o); return { ok: true, text: 'fui pelo outro caminho', sessionId: 'nova', error: null } },
-  })
-
-  await handler.handle('@infra roda os testes')
-
-  assert.equal(foraDela.length, 1)
-  assert.equal(foraDela[0].prompt, 'roda os testes')
-  assert.equal(ditos.at(-1), '[infra] fui pelo outro caminho')
-})
-
-test('mas um tempo esgotado não é motivo para mandar a mesma coisa duas vezes', async () => {
-  const foraDela = []
-  const { handler, ditos } = montarComWpp({
-    listAgents: async () => [noHost('infra', 'DELE-1')],
-    runAttached: async () => ({ ok: false, text: '', sessionId: null, error: 'passei do tempo limite (60s) esperando a sessão infra', podeCair: false }),
-    run: async (o) => { foraDela.push(o); return { ok: true, text: 'nao devia', sessionId: 'x', error: null } },
-  })
-
-  await handler.handle('@infra roda os testes')
-
-  assert.deepEqual(foraDela, [], 'a mensagem já tinha sido digitada na sessão dele')
-  assert.match(ditos.at(-1), /tempo limite/)
-})
-
-test('sessão do próprio bot não usa esse caminho', async () => {
-  const dentro = []
-  const foraDela = []
-  const { handler } = montarComWpp({
-    listAgents: async () => [],
-    runAttached: async (o) => { dentro.push(o); return { ok: true, text: 'x', sessionId: 'y', error: null } },
-    run: async (o) => { foraDela.push(o); return { ok: true, text: 'ok', sessionId: 'sid', error: null } },
-  })
-  await handler.handle('/new ~ minha')
-  await handler.handle('@minha oi')
-
-  assert.deepEqual(dentro, [])
-  assert.equal(foraDela.length, 1)
 })

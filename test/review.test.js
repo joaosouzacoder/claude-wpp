@@ -1,9 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createReviewer, lerPedidos, promptRevisao, lerRemote, termosDeBusca, pareceSegredo, semAssinatura, lerVeredito, lerMarca, marca, estadoCi, NEGADOS } from '../src/review.js'
+import { createReviewer, lerPedidos, promptRevisao, lerRemote, termosDeBusca, pareceSegredo, semAssinatura, lerVeredito, lerMarca, marca, estadoCi, NEGADOS, FERRAMENTAS_REVISAO, caminhoSensivel, dentroDaRaiz, criarGuardaDeRevisao } from '../src/review.js'
 
 const MILTON = '5511911111111'
 const OUTRO = '5511922222222'
@@ -22,9 +22,7 @@ function montar({ estado = 'OPEN', revisao = 'Sem achados.\n— Claudinei', falh
   let liberar
   const portao = new Promise((r) => { liberar = r })
   const exec = async (bin, args, opts = {}) => {
-    let diffNoDisco = null
-    try { if (bin === 'claude' && opts.cwd) diffNoDisco = readFileSync(join(opts.cwd, '.claude-wpp-review', 'pr.diff'), 'utf8') } catch {}
-    chamadas.push({ bin, args, input: opts.input ?? null, cwd: opts.cwd ?? null, diffNoDisco })
+    chamadas.push({ bin, args, input: opts.input ?? null, cwd: opts.cwd ?? null })
     if (bin === 'gh' && falhaGh === args[1]) return { code: 1, stdout: '', stderr: 'boom' }
     if (bin === 'gh' && diffGrande && args[1] === 'diff') return { code: 1, stdout: '', stderr: 'HTTP 406: the diff exceeded the maximum number of lines (20000)\nPullRequest.diff too_large' }
     if (bin === 'gh' && args[0] === 'api' && args[1] === 'user') return { code: 0, stdout: 'joaosouzacoder\n' }
@@ -55,16 +53,20 @@ function montar({ estado = 'OPEN', revisao = 'Sem achados.\n— Claudinei', falh
       return memoria ? { code: 0, stdout: JSON.stringify([{ path: 'gotchas/rls.md', title: 'RLS por tenant', snippet: 's' }]) } : { code: 1, stdout: '', stderr: 'no project' }
     }
     if (bin === 'ai-memory' && args[0] === 'read-page') return { code: 0, stdout: 'Toda query nova precisa filtrar por tenant.' }
-    if (bin === 'claude') {
-      await portao
-      return falhaClaude ? { code: 1, stdout: '', stderr: 'erro' } : { code: 0, stdout: revisao }
-    }
     throw new Error(`inesperado: ${bin} ${args.join(' ')}`)
+  }
+  const askClaude = async (opts) => {
+    let diffNoDisco = null
+    try { if (opts.cwd) diffNoDisco = readFileSync(join(opts.cwd, '.claude-wpp-review', 'pr.diff'), 'utf8') } catch {}
+    chamadas.push({ bin: 'claude', args: [], opts, input: opts.prompt, cwd: opts.cwd ?? null, diffNoDisco })
+    await portao
+    return falhaClaude ? { ok: false, text: '', error: 'erro', timedOut: false } : { ok: true, text: revisao, error: null, timedOut: false }
   }
   const revisor = createReviewer({
     requesters: [MILTON],
     owners: ['solvers-it'],
     exec,
+    askClaude,
     sendAsBot: async (jid, texto) => { enviados.push({ jid, texto }) },
     notifyOwner: async (texto) => { avisos.push(texto) },
     nomeDe: () => 'Milton Yoshida',
@@ -96,7 +98,11 @@ test('pedido do Milton: avisa, revisa sem ferramentas e comenta no PR', async ()
   await esperar()
 
   const claude = chamadas.find((c) => c.bin === 'claude')
-  assert.deepEqual(claude.args.slice(claude.args.indexOf('--tools'), claude.args.indexOf('--tools') + 2), ['--tools', ''])
+  assert.deepEqual(claude.opts.tools, [])
+  assert.deepEqual(claude.opts.settingSources, [])
+  assert.equal(claude.opts.strictMcpConfig, true)
+  assert.equal(claude.opts.permissionMode, 'dontAsk')
+  assert.equal(claude.opts.hooks, null)
   assert.match(claude.input, /diff --git a\/x b\/x/)
 
   const review = chamadas.find((c) => c.args[1] === 'review')
@@ -225,11 +231,12 @@ test('com clone do repo: roda restrito dentro dele, com regras e memórias do pr
   await esperar()
 
   const claude = chamadas.find((c) => c.bin === 'claude')
-  assert.ok(claude.args.includes('--restricted'))
-  assert.ok(claude.args.includes('--strict-mcp-config'))
-  assert.equal(claude.args[claude.args.indexOf('--tools') + 1], 'Read,Grep,Glob')
-  assert.ok(!claude.args.includes('--dangerously-skip-permissions'))
-  for (const negado of NEGADOS) assert.ok(claude.args.includes(negado))
+  assert.deepEqual(claude.opts.tools, FERRAMENTAS_REVISAO)
+  assert.deepEqual(claude.opts.disallowedTools, NEGADOS)
+  assert.deepEqual(claude.opts.settingSources, [])
+  assert.equal(claude.opts.strictMcpConfig, true)
+  assert.equal(claude.opts.permissionMode, 'dontAsk')
+  assert.ok(claude.opts.hooks?.PreToolUse?.[0]?.hooks?.[0], 'guarda PreToolUse ativa')
   assert.match(claude.input, /Nunca SQL concatenado/)
   assert.match(claude.input, /Toda query nova precisa filtrar por tenant/)
   assert.match(claude.input, /NÃO é o branch do PR/)
@@ -256,8 +263,8 @@ test('sem clone, segue sem ferramentas e sem memórias', async () => {
   await revisor.onOther({ key: chave(MILTON), text: PR })
   await esperar()
   const claude = chamadas.find((c) => c.bin === 'claude')
-  assert.equal(claude.args[claude.args.indexOf('--tools') + 1], '')
-  assert.ok(!claude.args.includes('--restricted'))
+  assert.deepEqual(claude.opts.tools, [])
+  assert.equal(claude.opts.hooks, null)
   assert.ok(!chamadas.some((c) => c.bin === 'ai-memory'))
 })
 
@@ -306,7 +313,8 @@ test('repo copiado de outro: usa o clone que tem o commit base, com as memórias
   await revisor.onOther({ key: chave(MILTON), text: COPIA })
   await esperar()
   const claude = chamadas.find((c) => c.bin === 'claude')
-  assert.ok(claude.args.includes('--restricted'))
+  assert.deepEqual(claude.opts.tools, FERRAMENTAS_REVISAO)
+  assert.ok(claude.opts.hooks?.PreToolUse)
   assert.match(claude.input, /clone local de `Solvers-it\/my-solvers`, de onde este repositório foi copiado/)
   assert.match(claude.input, /Regra do original/)
   const busca = chamadas.find((c) => c.bin === 'ai-memory' && c.args[0] === 'search')
@@ -330,7 +338,8 @@ test('clone sem o commit base não serve: segue sem ferramentas', async () => {
   await revisor.onOther({ key: chave(MILTON), text: COPIA })
   await esperar()
   const claude = chamadas.find((c) => c.bin === 'claude')
-  assert.ok(!claude.args.includes('--restricted'))
+  assert.deepEqual(claude.opts.tools, [])
+  assert.equal(claude.opts.hooks, null)
   assert.ok(!chamadas.some((c) => c.bin === 'ai-memory'))
 })
 
@@ -519,9 +528,45 @@ test('fetch do PR falhou: segue no clone como antes', async () => {
   await revisor.onOther({ key: chave(MILTON), text: PR })
   await esperar()
   const claude = chamadas.find((c) => c.bin === 'claude')
-  assert.ok(claude.args.includes('--restricted'))
+  assert.deepEqual(claude.opts.tools, FERRAMENTAS_REVISAO)
+  assert.ok(claude.opts.hooks?.PreToolUse)
   assert.match(claude.input, /Regra do clone/)
-  assert.ok(chamadas.some((c) => c.args[1] === 'review'))
+  assert.ok(chamadas.some((c) => c.args?.[1] === 'review'))
+})
+
+test('guarda PreToolUse confina leitura ao worktree, bloqueia symlinks de escape e bloqueia segredos', async () => {
+  const raiz = mkdtempSync(join(tmpdir(), 'guard-wt-'))
+  const fora = mkdtempSync(join(tmpdir(), 'guard-out-'))
+  writeFileSync(join(raiz, 'ok.js'), 'export const x = 1\n')
+  writeFileSync(join(raiz, '.env'), 'SECRET=1\n')
+  writeFileSync(join(fora, 'segredo.txt'), 'nao pode ler\n')
+  symlinkSync(join(fora, 'segredo.txt'), join(raiz, 'link-fora.txt'))
+
+  const guarda = criarGuardaDeRevisao(raiz)
+  const decisao = async (tool_name, tool_input) => (await guarda({ tool_name, tool_input })).hookSpecificOutput.permissionDecision
+
+  assert.equal(await decisao('Read', { file_path: join(raiz, 'ok.js') }), 'allow')
+  assert.equal(await decisao('Read', { file_path: 'ok.js' }), 'allow')
+  assert.equal(await decisao('Grep', { pattern: 'foo', path: raiz }), 'allow')
+  assert.equal(await decisao('Glob', { pattern: '**/*.js' }), 'allow')
+
+  assert.equal(await decisao('Bash', { command: 'ls' }), 'deny')
+  assert.equal(await decisao('Edit', { file_path: join(raiz, 'ok.js') }), 'deny')
+  assert.equal(await decisao('Read', { file_path: join(fora, 'segredo.txt') }), 'deny')
+  assert.equal(await decisao('Read', { file_path: '../fora.txt' }), 'deny')
+  assert.equal(await decisao('Read', { file_path: join(raiz, 'link-fora.txt') }), 'deny')
+  assert.equal(await decisao('Read', { file_path: join(raiz, '.env') }), 'deny')
+  assert.equal(await decisao('Read', { file_path: join(raiz, '.git/config') }), 'deny')
+  assert.equal(await decisao('Read', { file_path: join(raiz, 'id_rsa') }), 'deny')
+  assert.equal(await decisao('Read', { file_path: join(raiz, 'cert.pem') }), 'deny')
+  assert.equal(await decisao('Grep', { pattern: 'x', path: fora }), 'deny')
+  assert.equal(await decisao('Glob', { pattern: '../*.js' }), 'deny')
+
+  assert.equal(caminhoSensivel('.env.production'), true)
+  assert.equal(caminhoSensivel('config/credentials.json'), true)
+  assert.equal(caminhoSensivel('src/index.js'), false)
+  assert.equal(dentroDaRaiz(raiz, 'ok.js'), true)
+  assert.equal(dentroDaRaiz(raiz, join(raiz, 'link-fora.txt')), false)
 })
 
 test('auxiliares de veredito, marca e CI', () => {

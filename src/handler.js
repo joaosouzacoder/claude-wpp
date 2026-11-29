@@ -1,7 +1,6 @@
 import { rmSync, statSync, readFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { parse } from './router.js'
-import { emAndamento } from './claude.js'
 import { chunkText } from './text.js'
 import { promptComImagem, promptComArquivo, extrairArquivos } from './media.js'
 import { mimetypeDe } from './mimetypes.js'
@@ -19,11 +18,12 @@ const etiqueta = (nome) => (nome === SESSAO_WPP ? '' : `[${nome}] `)
 // attachment, and well under what WhatsApp shows of a caption.
 const PREVIA_ANEXO = 700
 
+// Bounded recent WhatsApp message ids: Baileys can redeliver a message after a
+// reconnect, and processing the same command twice would double-run or double-send.
+const SEEN_WA_IDS_MAX = 500
+
 // Every reply dispatched from here is read on a phone screen inside
-// WhatsApp, not a terminal. Recorded once per conversation (Claude Code's
-// system-prompt snapshot), so it only takes effect from a session's first
-// message onward — a session /importar picked up already had its own
-// snapshot locked in before this bot ever touched it.
+// WhatsApp, not a terminal.
 const FORMATO_WHATSAPP = 'Your reply will be read on WhatsApp, not a terminal or an IDE. Format it for that: short paragraphs, plain text, no large tables or deeply nested markdown — write so it reads well on a phone screen. To hand the user a file (a report, CSV, chart, PDF, image you created or found), write `[[arquivo: /absolute/path]]` on a line of its own — it is sent to them as an attachment and the line is removed from your reply. Only for files that exist; one line per file.'
 
 // Past this, a file named in a reply is not read into memory to be sent.
@@ -35,8 +35,6 @@ const AJUDA = [
   'Comandos:',
   '/new [dir] [nome] — cria sessão e ativa',
   '/ls — lista as sessões',
-  '/manuais — lista sessões do claude neste host que o bot não controla',
-  '/importar <n> [nome] — adota a sessão n da lista de /manuais',
   '/use <nome> — troca a sessão ativa',
   '/cd <dir> — muda a pasta da sessão ativa (a conversa recomeça)',
   '/end [nome] — encerra (sem nome, encerra a ativa)',
@@ -70,14 +68,6 @@ function numeroDoRascunho(bruto) {
   return digitos ? Number(digitos) : null
 }
 
-// A claude-agents name is freeform (spaces, punctuation, whatever `-n` got);
-// a session name here is not. Squash it into something sessions.create()
-// accepts, or give up and let it fall back to the usual s1/s2.
-function nomeSugerido(bruto) {
-  const limpo = String(bruto ?? '').trim().replace(/[^a-z0-9_-]/gi, '-').replace(/^-+|-+$/g, '').slice(0, 24)
-  return limpo || null
-}
-
 function duracao(ms) {
   const min = Math.round(ms / 60000)
   if (min < 1) return 'menos de 1min'
@@ -93,10 +83,20 @@ function ociosidade(iso) {
   return `${Math.floor(min / 60)}h`
 }
 
-export function createHandler({ sessions, run, runAttached = null, attach = null, transcribe, reply, replyFile = null, config, wpp = null, listAgents = null, relay = null, classify = null, log = null }) {
-  // What /manuais last showed, so /importar <n> knows which session that
-  // number meant. Only ever read right after a fresh /manuais.
-  let sessoesManuais = []
+export function createHandler({ sessions, run, transcribe, reply, replyFile = null, config, wpp = null, relay = null, classify = null, log = null }) {
+  const seenWaIds = new Set()
+
+  function jaVista(raw) {
+    const id = raw?.key?.id
+    if (!id) return false
+    if (seenWaIds.has(id)) return true
+    seenWaIds.add(id)
+    if (seenWaIds.size > SEEN_WA_IDS_MAX) {
+      const maisAntigo = seenWaIds.values().next().value
+      seenWaIds.delete(maisAntigo)
+    }
+    return false
+  }
 
   // A session keeps the instructions it read when it started. Editing
   // agent/CLAUDE.md would otherwise only take effect whenever someone
@@ -180,71 +180,22 @@ export function createHandler({ sessions, run, runAttached = null, attach = null
     // On disk before the first token: if this process dies mid-run, the next
     // boot is the only thing left that can tell you the reply is owed.
     sessions.beginRun(sessao.name, prompt)
-    // And remembered as ours, so that whatever the session goes on to say
-    // about this request can be told apart from what he asks it directly.
-    sessions.registrarPromptDoBot?.(sessao.name, prompt)
-
-    // A session he opened himself is answered *inside* it: `--bg --resume`
-    // would fork the conversation into a new id and leave his own sitting
-    // idle, which is exactly what he did not want. `runAttached` types into
-    // it through `claude attach`, so his session is the one that answers.
-    // Anything that stops that — no tmux, a dead window — falls back to the
-    // old path rather than dropping the message.
-    if (runAttached && sessao.adotadaDe) {
-      // The agent id is looked up now, not trusted from disk: a session is
-      // relisted under a new id after a restart, and a conversation he
-      // started in his own terminal never had one. Without an id the window
-      // opens the conversation directly — see attached.js.
-      const agentId = await idDoAgente(sessao)
-      let janelaNova = null
-      const r = await conduzir(sessao, (opcoes) => runAttached({
-        ...opcoes,
-        prompt,
-        agentId,
-        sessionId: sessao.claudeSessionId,
-        nome: sessao.name,
-      }).then((res) => {
-        if (res.abriu) janelaNova = res.janela
-        return res
-      }), { permitirQueda: true })
-      if (!r?.caiu) {
-        // Where the conversation now lives, said once: from his terminal the
-        // same window is one `tmux attach` away, and then both of them are
-        // typing into the same session instead of two beside each other.
-        if (janelaNova) await reply(`[${sessao.name}] essa conversa está rodando aqui: tmux attach -t ${janelaNova}`).catch(() => {})
-        return r
-      }
-      log?.warn?.(`[${sessao.name}] não consegui responder dentro da sessão dele (${r.motivo}); vou pela via normal.`)
-      sessions.beginRun(sessao.name, prompt)
-    }
 
     return conduzir(sessao, (opcoes) => run({
       ...opcoes,
       prompt,
       sessionId: sessao.claudeSessionId,
       appendSystemPrompt: FORMATO_WHATSAPP,
-      // The conversation he opened himself, when this name was taken over
-      // from one: the sweep may tidy up our own forks, never his session.
-      preservar: sessao.adotadaDe ? [sessao.adotadaDe] : [],
-      // On a conversation of his, the bot's side of it stays listed under a
-      // name of its own — `infra-wpp` next to his `infra` — so it is clear
-      // where the answers are happening, and he can `claude attach` it.
-      ...(sessao.adotadaDe ? { name: `${sessao.name}-wpp`, manterEntrada: true } : {}),
     }))
   }
 
-  // Carries one turn from start to delivered reply, whether it was dispatched
-  // just now or picked back up after a restart: the busy flag, the progress
-  // notices, the answer, and draining whatever queued up behind it.
-  async function conduzir(sessao, iniciar, { avisou = false, permitirQueda = false } = {}) {
+  // Carries one turn from start to delivered reply: the busy flag, the
+  // progress notices, the answer, and draining whatever queued up behind it.
+  async function conduzir(sessao, iniciar, { avisou = false } = {}) {
     sessao.busy = true
     sessao.abort = new AbortController()
 
     try {
-      // run() rejecting outright (not resolving {ok:false, error}, which is
-      // its normal way of reporting a failure) must still land on the same
-      // path: otherwise the exception skips straight past the queue-drain
-      // continuation below, orphaning whatever is already queued behind it.
       const r = await iniciar({
         bin: config.claudeBin,
         name: sessao.name,
@@ -252,7 +203,6 @@ export function createHandler({ sessions, run, runAttached = null, attach = null
         slowNoticeMs: config.slowNoticeMs,
         heartbeatMs: config.heartbeatMs,
         timeoutMs: config.timeoutMs,
-        blockedTimeoutMs: config.blockedTimeoutMs,
         model: sessao.name === SESSAO_WPP ? config.wppModel ?? null : null,
         signal: sessao.abort.signal,
         onSlow: (decorrido) => {
@@ -266,27 +216,14 @@ export function createHandler({ sessions, run, runAttached = null, attach = null
         onDispatch: (disparo) => sessions.markDispatched(sessao.name, disparo),
       }).catch((err) => ({ ok: false, text: '', sessionId: null, error: err.message ?? String(err) }))
 
-      // sessionBroken means the id we tried to --resume is proven dead (claude
-      // reported it as a failed session, not just busy or blocked elsewhere) —
-      // keeping it would only make every future message repeat this same
-      // failure forever. Drop it so the next one starts a fresh conversation
-      // instead of resuming a target that can never come back.
-      // Could not even get the message in front of him: say so upstream and
-      // let the caller try the other path, instead of reporting an error he
-      // can do nothing about.
-      if (permitirQueda && !r.ok && r.podeCair) return { caiu: true, motivo: r.error }
-
+      // sessionBroken means the id we tried to resume is proven dead — drop it
+      // so the next turn starts a fresh conversation instead of failing forever.
       if (r.sessionBroken) sessao.claudeSessionId = null
       else if (r.sessionId) sessao.claudeSessionId = r.sessionId
-      // The bot gave up waiting on a turn still open: whatever the session
-      // writes after this point is his, and the watcher delivers it.
-      if (r.tarde && r.desde) sessions.marcarEntregaTardia?.(sessao.name, r.desde)
       sessions.touch(sessao.name)
 
       // A delivery failure here (WhatsApp send rejecting) must never strand
-      // whatever is already queued behind this turn — the run itself did
-      // finish, so the queue still has to drain, the same way onSlow/onNotice
-      // above already tolerate reply() failing.
+      // whatever is already queued behind this turn.
       await responder(sessao.name, r.ok ? r.text : `Erro: ${r.error}`, sessao.cwd).catch(() => {})
     } finally {
       sessao.busy = false
@@ -315,48 +252,14 @@ export function createHandler({ sessions, run, runAttached = null, attach = null
     await executar(sessao, prompt)
   }
 
-  // Only a turn in progress (starting up included) or `blocked` means it is
-  // still going. Anything else — gone from the listing, done, failed, or a
-  // listing that could not be read — falls through to asking you, which is
-  // the safe side: nothing re-runs on its own.
-  async function agenteVivo(bgId) {
-    if (!bgId || !attach || !listAgents) return false
-    const lista = await listAgents(config.claudeBin).catch(() => null)
-    const estado = lista?.find((a) => a.id === bgId)
-    return emAndamento(estado) || estado?.state === 'blocked'
-  }
-
   // Every acknowledged request owes a terminal answer. A run killed with the
-  // process never produced one, so the next boot delivers it.
+  // process never produced one, so the next boot delivers the notice and lets
+  // the owner decide whether to re-run or discard it.
   async function recuperar() {
     for (const s of sessions.interrompidas()) {
-      // One session's notice failing to deliver must not abort the loop and
-      // silently skip every other interrupted session behind it.
       try {
-        const { prompt, startedAt, bgId, sessionId } = s.pending
+        const { prompt, startedAt } = s.pending
         const quando = ociosidade(startedAt)
-
-        // Still running in claude's daemon, which a restart of this process
-        // does not touch: wait for it like any other turn. Offering /retomar
-        // here would run the same request a second time, alongside the first.
-        // Checked before the transcript on purpose: a turn in progress can
-        // already have written intermediate text, which is not its answer.
-        if (await agenteVivo(bgId)) {
-          await reply(`[${s.name}] Reiniciei no meio do seu pedido, mas ele continua rodando — mando a resposta quando terminar.`).catch(() => {})
-          conduzir(s, (opcoes) => attach({ ...opcoes, bgId, sessionId: sessionId ?? s.claudeSessionId, sentAt: startedAt }), { avisou: true })
-            .catch(() => {})
-          continue
-        }
-
-        // The claude session runs detached from this process: the work may well
-        // have finished while nobody was listening. Hand that over instead of
-        // asking you to repeat a request that was already answered.
-        const ultima = await sessions.lastReply?.(s.name).catch(() => null)
-        if (ultima?.timestamp && Date.parse(ultima.timestamp) > Date.parse(startedAt)) {
-          sessions.endRun(s.name)
-          await responder(s.name, `(chegou enquanto eu reiniciava — é a última resposta da sessão)\n\n${ultima.content}`, s.cwd)
-          continue
-        }
 
         await reply([
           `[${s.name}] Este pedido foi interrompido por um reinício ${quando === 'agora' ? 'agora há pouco' : `há ${quando}`} e nunca terminou:`,
@@ -392,48 +295,6 @@ export function createHandler({ sessions, run, runAttached = null, attach = null
       return reply(linhas.join('\n'))
     },
 
-    // Sessions started by hand (`claude` or `claude --bg`, outside the bot)
-    // don't show up in /ls: sessions.js is the source of truth for what this
-    // bot knows about, not the host. This is the window into the rest.
-    async manuais() {
-      if (!listAgents) return reply('Não consigo listar sessões do host agora.')
-      const todas = await listAgents(config.claudeBin).catch(() => null)
-      if (!todas) return reply('Não consegui listar as sessões do claude agora.')
-
-      const conhecidas = new Set(sessions.list().map((s) => s.claudeSessionId).filter(Boolean))
-      sessoesManuais = todas.filter((s) => s.sessionId && !conhecidas.has(s.sessionId))
-      if (!sessoesManuais.length) return reply('Nenhuma sessão do claude fora do bot agora.')
-
-      const linhas = sessoesManuais.map((s, i) => {
-        const tipo = s.kind === 'interactive' ? 'interativa' : 'background'
-        // `status` (busy/idle) só existe com processo vivo. Sem ele, `state`
-        // é o que sobra — "done" é justamente o caso que já vimos travar de
-        // formas imprevisíveis ao ser resumido (o processo já saiu de vez).
-        const estado = s.status ?? s.state ?? '?'
-        const risco = !s.status && s.state === 'done' ? ' — processo já saiu, resumir pode travar' : ''
-        return `${i + 1}. ${s.name ?? '(sem nome)'} — ${s.cwd}  (${estado} · ${tipo})${risco}`
-      })
-      return reply(linhas.join('\n'))
-    },
-
-    async importar(args) {
-      const indice = numeroDoRascunho(args[0])
-      if (!indice) return reply('Uso: /importar <número> [nome] — os números vêm de /manuais.')
-      const alvo = sessoesManuais[indice - 1]
-      if (!alvo) return reply(`Não achei o número ${indice}. Manda /manuais de novo pra atualizar a lista.`)
-
-      // Without a name, keep the one the session already had (sanitized to
-      // what a session name may contain) instead of falling back straight to
-      // s1/s2 — you picked it from the list because you recognized that name.
-      const nome = args[1] || nomeSugerido(alvo.name)
-      try {
-        const s = sessions.create({ cwd: alvo.cwd, name: nome, claudeSessionId: alvo.sessionId })
-        return reply(`Sessão [${s.name}] importada de ${s.cwd}. Ativa agora: [${s.name}].`)
-      } catch (err) {
-        return reply(`Não deu: ${err.message}`)
-      }
-    },
-
     async use(args) {
       const nome = args[0]
       if (!nome) return reply('Uso: /use <nome>')
@@ -446,8 +307,6 @@ export function createHandler({ sessions, run, runAttached = null, attach = null
       if (!dir) return reply('Uso: /cd <diretório> — muda a pasta da sessão ativa')
       const s = sessions.active()
       if (!s) return reply('Não há sessão ativa. Manda /new pra criar uma.')
-      // Moving mid-turn would read the reply from the wrong folder, and a
-      // pending interrupted request belongs to the conversation /cd discards.
       if (s.busy) return reply(`[${s.name}] está rodando agora — espera terminar ou manda /stop antes de trocar de pasta.`)
       if (s.pending) return reply(`[${s.name}] tem um pedido interrompido esperando você: manda /retomar ou /descartar antes de trocar de pasta.`)
 
@@ -649,72 +508,13 @@ export function createHandler({ sessions, run, runAttached = null, attach = null
     return despachar(sessao, `${cabecalho}\n\n${prompt}`)
   }
 
-  // A session on this host that he started himself, with that name. Sessions
-  // the bot already tracks are skipped, and a `done` one is left alone: its
-  // process is gone and resuming it has been seen to hang.
-  async function doHost(nome) {
-    if (!listAgents) return []
-    const todas = await listAgents(config.claudeBin).catch(() => null)
-    if (!todas) return []
-    const minhas = new Set(sessions.list().flatMap((s) => [s.claudeSessionId, s.adotadaDe]).filter(Boolean))
-    return todas.filter((a) => a.sessionId
-      && !minhas.has(a.sessionId)
-      && nomeSugerido(a.name) === nome
-      && (a.status ? a.status !== 'done' : a.state !== 'done'))
-  }
-
-  // The live agent behind a session of his, looked up every time. A stored id
-  // goes stale — `claude agents` relists a session under a new one — and a
-  // session he started in his own terminal never appears here at all, which
-  // is a null and not a failure: the window opens the conversation instead.
-  async function idDoAgente(sessao) {
-    if (!listAgents) return sessao.agenteId ?? null
-    const todas = await listAgents(config.claudeBin).catch(() => null)
-    if (!todas) return sessao.agenteId ?? null
-    const alvo = todas.find((a) => a.id
-      && (a.sessionId === sessao.claudeSessionId || a.sessionId === sessao.adotadaDe))
-    const id = alvo?.id ?? null
-    if (id !== sessao.agenteId) sessao.agenteId = id
-    return id
-  }
-
-  // `@infra` means the `infra` he is looking at, not a namesake the bot
-  // happens to have created. If one exists on the host, the name is pointed
-  // at it — once, and it stays pointed there.
-  async function sessaoChamada(nome) {
-    const candidatas = await doHost(nome)
-    if (candidatas.length > 1) {
-      return { erro: [`Tem mais de uma sessão chamada ${nome} aberta neste host:`,
-        ...candidatas.map((c) => `- ${c.cwd}`),
-        'Renomeia uma delas, ou me diz a pasta.'].join('\n') }
-    }
-    if (candidatas.length === 1) {
-      const alvo = candidatas[0]
-      // The id has to be read before adopting: `adotar` mutates the very
-      // object `get` returns, so comparing afterwards always says "unchanged".
-      const registrada = sessions.get(nome)
-      const idAntes = registrada?.claudeSessionId ?? null
-      const sessao = sessions.adotar(nome, { cwd: alvo.cwd, claudeSessionId: alvo.sessionId, agenteId: alvo.id ?? null })
-      const adotada = idAntes !== alvo.sessionId
-      return { sessao, adotada }
-    }
-    const sessao = sessions.get(nome)
-    return sessao ? { sessao } : { erro: `Não achei a sessão ${nome}. Manda /ls.` }
-  }
-
   // The butler handing work to a project session, through the API. Same path
   // as a typed `@sessão`, so the reply reaches him labelled with that name.
   async function despacharDeFora({ session, prompt, cwd }) {
     let sessao = null
     if (session) {
-      // Same resolution as `@nome`: the session he opened himself wins over a
-      // namesake of the bot's own.
-      const r = await sessaoChamada(session)
-      if (r.erro) {
-        if (!cwd) return { ok: false, error: typeof r.erro === 'string' ? r.erro : r.erro.split('\n')[0] }
-      } else {
-        sessao = r.sessao
-      }
+      sessao = sessions.get(session)
+      if (!sessao && !cwd) return { ok: false, error: `Não achei a sessão ${session}. Manda /ls.` }
     } else {
       sessao = sessions.active()
     }
@@ -771,9 +571,12 @@ export function createHandler({ sessions, run, runAttached = null, attach = null
   async function handle(entrada) {
     const { text, media, raw } = typeof entrada === 'string' ? { text: entrada, media: null, raw: null } : (entrada ?? {})
 
+    if (jaVista(raw)) {
+      log?.debug?.(`[handler] ignorando redelivery duplicada ${raw.key.id}`)
+      return
+    }
+
     if (media?.tooLarge) {
-      // The sender does not always say the size; then it was only found out
-      // by counting the bytes, and the download stopped at the ceiling.
       const tamanho = media.size ? `tem ${Math.round(media.size / 1024 / 1024)} MB — ` : 'está '
       return reply(`O arquivo ${media.fileName ?? ''} ${tamanho}acima do limite que eu baixo. Compacta ou manda um pedaço.`)
     }
@@ -800,12 +603,6 @@ export function createHandler({ sessions, run, runAttached = null, attach = null
 
     if (cmd.type === 'command') return rodarComando(cmd)
 
-    // Plain words that mean a bot command run as that command — but only
-    // where there is no butler. With one, two things would be reading the
-    // same sentence and racing to act on it; the butler has every command as
-    // a tool and the conversation to know what was meant, so it decides
-    // alone, and he stops seeing "🗣️ Entendi: /comando" in front of his own
-    // words.
     if (interpretar && !wpp && !cmd.target && (!media || media.kind === 'audio')) {
       const linha = await interpretar({
         texto: cmd.text,
@@ -818,17 +615,10 @@ export function createHandler({ sessions, run, runAttached = null, attach = null
       }
     }
 
-    // Everything he says that is not a command is said to the butler, which
-    // is the one that decides what it means — answering, writing to someone,
-    // or handing the work to a project session. `@sessão` is how he reaches a
-    // session directly, and without the personal account there is no butler,
-    // so plain text keeps going to the active session as it always did.
     let sessao
     if (cmd.target) {
-      const r = await sessaoChamada(cmd.target)
-      if (r.erro) return reply(r.erro)
-      sessao = r.sessao
-      if (r.adotada) await reply(`(passei a usar a sua sessão ${sessao.name} de ${sessao.cwd})`)
+      sessao = sessions.get(cmd.target)
+      if (!sessao) return reply(`Não achei a sessão ${cmd.target}. Manda /ls.`)
     } else {
       try {
         sessao = wpp ? await sessaoDoMordomo() : (sessions.active() ?? await sessions.create({ cwd: config.defaultCwd }))
@@ -845,11 +635,5 @@ export function createHandler({ sessions, run, runAttached = null, attach = null
     return despachar(sessao, prompt)
   }
 
-  // Something a session said on its own, with nobody waiting on a turn: it
-  // reaches him labelled like any other answer from that session.
-  async function avisarDaSessao(nome, texto) {
-    await responderTexto(nome, texto)
-  }
-
-  return { handle, recuperar, despacharDeFora, rodarTarefa, avisarDaSessao }
+  return { handle, recuperar, despacharDeFora, rodarTarefa }
 }

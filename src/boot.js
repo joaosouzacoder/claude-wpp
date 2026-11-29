@@ -4,7 +4,7 @@ import { createOutbox } from './outbox.js'
 import { createWhatsapp, aceitaTudo, credenciaisValidas, MIDIAS_ARQUIVADAS } from './whatsapp.js'
 import { createWpp } from './wpp.js'
 import { createScheduler } from './scheduler.js'
-import { runClaude } from './claude.js'
+import { oneShotClaude } from './claude.js'
 
 // index.js runs main() the moment it is imported (see the bottom of that
 // file), which makes anything defined inline there untestable without also
@@ -57,7 +57,7 @@ export function montarContaPessoal(config, avisar, log, bot = null) {
     outbox,
     wa: me,
     bot,
-    run: runClaude,
+    run: oneShotClaude,
     config: {
       claudeBin: config.claudeBin,
       agentCwd: config.agentCwd,

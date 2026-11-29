@@ -12,32 +12,29 @@ import { createOutbox } from '../src/outbox.js'
 
 // The butler session runs on its own model; every other session inherits the
 // machine's default, which is the owner's to choose.
-const BG_OUT = (id) => `backgrounded · \x1b[36m${id}\x1b[39m\n`
-
 function claudeFalso() {
-  const disparos = []
+  const opcoes = []
   const claude = createClaude({
-    runCli: async (bin, args) => {
-      if (args[0] === '--bg') { disparos.push(args); return { code: 0, stdout: BG_OUT('abc12345'), stderr: '' } }
-      if (args[0] === 'agents') return { code: 0, stdout: JSON.stringify([{ id: 'abc12345', sessionId: 'sid-1', status: 'idle', state: 'done' }]), stderr: '' }
-      return { code: 0, stdout: '', stderr: '' }
+    sdkQuery: ({ options }) => {
+      opcoes.push(options)
+      return {
+        close() {},
+        async *[Symbol.asyncIterator]() {
+          yield { type: 'result', subtype: 'success', is_error: false, result: 'ok', session_id: 'sid-1' }
+        },
+      }
     },
-    trust: () => {},
-    readReply: async () => ({ content: 'ok', timestamp: new Date(2_000_000).toISOString() }),
-    readTurnEnd: async () => null,
-    sleep: async () => {},
-    now: () => 2_000_000,
   })
-  return { claude, disparos }
+  return { claude, opcoes }
 }
 
-test('run passa --model só quando um modelo é pedido', async () => {
-  const { claude, disparos } = claudeFalso()
-  await claude.run({ cwd: '/tmp/x', prompt: 'oi', model: 'sonnet', timeoutMs: 1000 })
-  await claude.run({ cwd: '/tmp/x', prompt: 'oi', timeoutMs: 1000 })
+test('run passa model só quando um modelo é pedido', async () => {
+  const { claude, opcoes } = claudeFalso()
+  await claude.run({ cwd: '/tmp/x', prompt: 'oi', model: 'sonnet', timeoutMs: 1000, slowNoticeMs: 5000 })
+  await claude.run({ cwd: '/tmp/x', prompt: 'oi', timeoutMs: 1000, slowNoticeMs: 5000 })
 
-  assert.deepEqual(disparos[0], ['--bg', '--dangerously-skip-permissions', '--model', 'sonnet', 'oi'])
-  assert.ok(!disparos[1].includes('--model'), 'sem pedido, a sessão fica no default da máquina')
+  assert.equal(opcoes[0].model, 'sonnet')
+  assert.equal(opcoes[1].model, undefined, 'sem pedido, a sessão fica no default da máquina')
 })
 
 function montarHandler() {
