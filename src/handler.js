@@ -194,6 +194,8 @@ export function createHandler({ sessions, run, transcribe, reply, replyFile = nu
   async function conduzir(sessao, iniciar, { avisou = false } = {}) {
     sessao.busy = true
     sessao.abort = new AbortController()
+    const inicio = Date.now()
+    log?.info?.(`[${sessao.name}] turno iniciado`)
 
     try {
       const r = await iniciar({
@@ -221,6 +223,10 @@ export function createHandler({ sessions, run, transcribe, reply, replyFile = nu
       if (r.sessionBroken) sessao.claudeSessionId = null
       else if (r.sessionId) sessao.claudeSessionId = r.sessionId
       sessions.touch(sessao.name)
+
+      const segundos = Math.round((Date.now() - inicio) / 1000)
+      if (r.ok) log?.info?.(`[${sessao.name}] turno concluído em ${segundos}s (${r.text.length} chars)`)
+      else log?.warn?.(`[${sessao.name}] turno falhou em ${segundos}s: ${String(r.error ?? '').slice(0, 160)}`)
 
       // A delivery failure here (WhatsApp send rejecting) must never strand
       // whatever is already queued behind this turn.

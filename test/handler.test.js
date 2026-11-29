@@ -151,6 +151,25 @@ test('ignora redelivery duplicada com o mesmo wa_id', async () => {
   assert.equal(execucoes, 1)
 })
 
+test('loga início e fim do turno sem vazar o conteúdo do prompt nem da resposta', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'handler-log-'))
+  const logs = []
+  const handler = createHandler({
+    sessions: createSessions({ store: createStore(join(dir, 'state.json')), defaultCwd: dir }),
+    run: async () => ({ ok: true, text: 'segredo-da-resposta', sessionId: 'sid-1', error: null }),
+    transcribe: async () => ({ ok: true, text: '', error: null }),
+    reply: async () => {},
+    config: { slowNoticeMs: 5000, timeoutMs: 1000, maxMessageChars: 500, claudeBin: 'claude', defaultCwd: dir },
+    log: { info: (m) => logs.push(m), warn: (m) => logs.push(m) },
+  })
+
+  await handler.handle('segredo-do-prompt')
+  assert.equal(logs.length, 2)
+  assert.match(logs[0], /\[s1\] turno iniciado/)
+  assert.match(logs[1], /\[s1\] turno concluído em \d+s \(19 chars\)/)
+  assert.doesNotMatch(logs.join('\n'), /segredo-do-prompt|segredo-da-resposta/)
+})
+
 test('/use troca a ativa', async () => {
   const { handler, sessions, dir } = montar()
   await handler.handle(`/new ${dir} a`)

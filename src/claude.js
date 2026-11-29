@@ -119,6 +119,7 @@ export function createClaude({
     timeoutMs = null,
     appendSystemPrompt = null,
     model = null,
+    strictMcpConfig = true,
     onSlow,
     onNotice,
     onDispatch,
@@ -159,6 +160,7 @@ export function createClaude({
       }
       if (bin && bin !== 'claude') options.pathToClaudeCodeExecutable = bin
       if (model) options.model = model
+      if (strictMcpConfig) options.strictMcpConfig = true
       if (sessionId) options.resume = sessionId
       else if (name) options.title = name
       if (appendSystemPrompt) {

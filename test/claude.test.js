@@ -78,6 +78,7 @@ test('new session runs with bypassPermissions, strips API key, and returns sessi
   assert.equal(calls[0].options.cwd, '/tmp/proj')
   assert.equal(calls[0].options.permissionMode, 'bypassPermissions')
   assert.equal(calls[0].options.allowDangerouslySkipPermissions, true)
+  assert.equal(calls[0].options.strictMcpConfig, true)
   assert.equal(calls[0].options.title, 'api')
   assert.equal(calls[0].options.resume, undefined)
   assert.equal(calls[0].options.pathToClaudeCodeExecutable, undefined)
