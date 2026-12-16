@@ -18,6 +18,29 @@ export function contaPessoalPareada(config) {
   return Boolean(config.personalNumber) && credenciaisValidas(config.personalAuthDir)
 }
 
+// A logged-out bot session cannot recover on its own: exiting would make
+// systemd hammer WhatsApp with a 401 every 5s and take the personal capture
+// and HTTP API down with it. Degrade cleanly so /healthz reports wa:"closed"
+// and the personal account keeps recording until the owner runs `npm run pair`.
+export async function conectarBot(whatsapp, log) {
+  try {
+    await whatsapp.connect()
+    return true
+  } catch (err) {
+    if (!err?.deslogado) throw err
+    log?.error?.(`conta do bot não subiu: ${err.message}. Sigo sem ela — pare o serviço e rode \`npm run pair\`.`)
+    return false
+  }
+}
+
+// Distinguish "personal account not configured" (omit `me` from /healthz) from
+// "configured but failed to boot / not paired" (report `me: "closed"` so the
+// health check flags it instead of returning a false healthy).
+export function estadoPessoalDe(config, pessoal) {
+  if (pessoal) return () => pessoal.me.state()
+  return config.personalNumber ? () => 'closed' : null
+}
+
 // `bot` is the bot's own WhatsApp, used for drafts approved with /bot.
 export function montarContaPessoal(config, avisar, log, bot = null) {
   const db = openDb(config.dbPath)
@@ -72,6 +95,7 @@ export function montarContaPessoal(config, avisar, log, bot = null) {
     send: wpp.send,
     decide: wpp.decide,
     notify: avisar,
+    canSend: (job) => (job.sender === 'bot' ? bot?.state?.() === 'open' : me.state() === 'open'),
     toleranceSec: config.scheduleToleranceSec,
     timezone: config.timezone,
     intervalMs: config.schedulerIntervalMs,

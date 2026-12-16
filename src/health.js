@@ -18,6 +18,7 @@ export function lerSaude({ ok, status, corpo, erro }) {
   if (erro) return { saudavel: false, motivo: `API não respondeu (${erro})` }
   if (!ok) return { saudavel: false, motivo: `API respondeu HTTP ${status}` }
   if (corpo?.wa !== 'open') return { saudavel: false, motivo: `WhatsApp do bot está "${corpo?.wa ?? '?'}"` }
+  if (corpo?.me != null && corpo.me !== 'open') return { saudavel: false, motivo: `WhatsApp pessoal está "${corpo.me}"` }
   return { saudavel: true, motivo: null }
 }
 

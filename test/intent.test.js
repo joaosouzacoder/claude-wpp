@@ -29,6 +29,38 @@ test('textoCitado reads the quoted text', () => {
   const raw = { message: { extendedTextMessage: { text: 'ok', contextInfo: { quotedMessage: { conversation: 'Rascunho #2' } } } } }
   assert.equal(textoCitado(raw), 'Rascunho #2')
   assert.equal(textoCitado(null), null)
+
+  const efemera = {
+    message: {
+      ephemeralMessage: {
+        message: {
+          extendedTextMessage: {
+            text: 'manda pelo bot',
+            contextInfo: {
+              quotedMessage: {
+                ephemeralMessage: { message: { extendedTextMessage: { text: 'Rascunho #9' } } },
+              },
+            },
+          },
+        },
+      },
+    },
+  }
+  assert.equal(textoCitado(efemera), 'Rascunho #9')
+
+  const docCitado = {
+    message: {
+      extendedTextMessage: {
+        text: 'ok',
+        contextInfo: {
+          quotedMessage: {
+            documentWithCaptionMessage: { message: { documentMessage: { caption: 'Anexo #4' } } },
+          },
+        },
+      },
+    },
+  }
+  assert.equal(textoCitado(docCitado), 'Anexo #4')
 })
 
 test('a draft command runs only on a draft he pointed at', () => {

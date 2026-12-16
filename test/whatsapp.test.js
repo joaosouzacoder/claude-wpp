@@ -402,3 +402,74 @@ test('sendDocument sem conexão explica em vez de estourar dentro do baileys', a
   const { wa } = montarWhatsapp()
   await assert.rejects(wa.sendDocument('5511911111111', { content: 'x', fileName: 'a.txt' }), /não está conectado/)
 })
+
+test('socket ignora status@broadcast e preserva grupos e conversas diretas', async () => {
+  const { wa, sockets, criarSocket } = montarWhatsapp()
+  const conectando = wa.connect()
+  const sock = await aguardarSocket(sockets)
+  sock.ev.emit('connection.update', { connection: 'open' })
+  await conectando
+
+  const opcoes = criarSocket.mock.calls[0].arguments[0]
+  assert.equal(typeof opcoes.shouldIgnoreJid, 'function')
+  assert.equal(opcoes.shouldIgnoreJid('status@broadcast'), true)
+  assert.equal(opcoes.shouldIgnoreJid('5511911111111@s.whatsapp.net'), false)
+  assert.equal(opcoes.shouldIgnoreJid('1-2@g.us'), false)
+})
+
+test('classificar desembrulha mensagem temporária e visualização única', () => {
+  const efemera = classificar({
+    message: { ephemeralMessage: { message: { extendedTextMessage: { text: 'some em 24h' } } } },
+  })
+  assert.deepEqual(efemera, { kind: 'text', text: 'some em 24h', mimetype: null })
+
+  const viewOnce = classificar({
+    message: { viewOnceMessageV2: { message: { imageMessage: { caption: 'foto', mimetype: 'image/jpeg', fileLength: 100 } } } },
+  })
+  assert.deepEqual(viewOnce, { kind: 'image', text: 'foto', mimetype: 'image/jpeg', size: 100 })
+})
+
+test('log de queda inclui o detalhe do erro quando o Baileys informa', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    const { wa, sockets, logs } = montarWhatsapp()
+    const conectando = wa.connect()
+    const sock = await aguardarSocket(sockets)
+    sock.ev.emit('connection.update', { connection: 'open' })
+    await conectando
+
+    sock.ev.emit('connection.update', {
+      connection: 'close',
+      lastDisconnect: { error: { output: { statusCode: 500 }, message: 'Stream Errored (ack)' } },
+    })
+    assert.match(logs.warn[0], /500 — Stream Errored \(ack\)/)
+  } finally {
+    mock.timers.reset()
+  }
+})
+
+test('falha assíncrona em saveCreds é registrada no log em vez de virar unhandledRejection', async () => {
+  let naoTratada = null
+  const ouvir = (err) => { naoTratada = err }
+  process.on('unhandledRejection', ouvir)
+  try {
+    const { wa, sockets, logs } = montarWhatsapp({
+      autenticar: async () => ({
+        state: {},
+        saveCreds: async () => { throw new Error('EISDIR: illegal operation on a directory') },
+      }),
+    })
+    const conectando = wa.connect()
+    const sock = await aguardarSocket(sockets)
+    sock.ev.emit('connection.update', { connection: 'open' })
+    await conectando
+
+    sock.ev.emit('creds.update')
+    await new Promise((r) => setImmediate(r))
+    assert.equal(naoTratada, null)
+    assert.equal(logs.error.length, 1)
+    assert.match(logs.error[0], /falha ao salvar credenciais.*EISDIR/)
+  } finally {
+    process.off('unhandledRejection', ouvir)
+  }
+})

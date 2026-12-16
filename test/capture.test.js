@@ -144,3 +144,24 @@ test('mensagem sem texto nem mídia conhecida não é gravada', () => {
   assert.equal(db.prepare('select count(*) c from messages').get().c, 0)
   db.close()
 })
+
+test('mensagens temporárias, visualização única e documento com legenda são desembrulhados', () => {
+  const efemera = normalize(noGrupo({
+    ephemeralMessage: { message: { extendedTextMessage: { text: 'mensagem que expira', contextInfo: { stanzaId: 'Q1' } } } },
+  }))
+  assert.equal(efemera.kind, 'text')
+  assert.equal(efemera.body, 'mensagem que expira')
+  assert.equal(efemera.quotedWaId, 'Q1')
+
+  const docLegenda = normalize(noGrupo({
+    documentWithCaptionMessage: { message: { documentMessage: { fileName: 'relatorio.pdf' } } },
+  }))
+  assert.equal(docLegenda.kind, 'document')
+  assert.equal(docLegenda.body, '[documento: relatorio.pdf]')
+
+  const viewOnce = normalize(noGrupo({
+    viewOnceMessageV2: { message: { imageMessage: { caption: 'só uma vez' } } },
+  }))
+  assert.equal(viewOnce.kind, 'image')
+  assert.equal(viewOnce.body, '[imagem] só uma vez')
+})

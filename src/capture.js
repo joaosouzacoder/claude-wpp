@@ -19,19 +19,45 @@ const TIPOS = [
   ['contactMessage', 'contact', (m) => `[contato: ${m.displayName ?? 'sem nome'}]`],
 ]
 
-function conteudo(m) {
-  if (m.conversation) {
-    return { kind: 'text', body: m.conversation, contextInfo: null }
+const ENVELOPES = [
+  'ephemeralMessage',
+  'viewOnceMessage',
+  'viewOnceMessageV2',
+  'viewOnceMessageV2Extension',
+  'documentWithCaptionMessage',
+]
+
+export function desembrulharMensagem(message) {
+  let atual = message
+  for (let i = 0; i < 5 && atual; i += 1) {
+    const proximo = ENVELOPES.map((k) => atual[k]?.message).find(Boolean)
+    if (!proximo) break
+    atual = proximo
   }
-  if (m.extendedTextMessage) {
+  return atual ?? null
+}
+
+export function contextoMensagem(message) {
+  const m = desembrulharMensagem(message)
+  if (!m) return null
+  return (m.extendedTextMessage ?? m.imageMessage ?? m.videoMessage ?? m.audioMessage ?? m.documentMessage)?.contextInfo ?? null
+}
+
+function conteudo(m) {
+  const interno = desembrulharMensagem(m)
+  if (!interno) return null
+  if (interno.conversation) {
+    return { kind: 'text', body: interno.conversation, contextInfo: null }
+  }
+  if (interno.extendedTextMessage) {
     return {
       kind: 'text',
-      body: m.extendedTextMessage.text ?? '',
-      contextInfo: m.extendedTextMessage.contextInfo ?? null,
+      body: interno.extendedTextMessage.text ?? '',
+      contextInfo: interno.extendedTextMessage.contextInfo ?? null,
     }
   }
   for (const [campo, kind, corpo] of TIPOS) {
-    if (m[campo]) return { kind, body: corpo(m[campo]), contextInfo: m[campo].contextInfo ?? null }
+    if (interno[campo]) return { kind, body: corpo(interno[campo]), contextInfo: interno[campo].contextInfo ?? null }
   }
   return null
 }

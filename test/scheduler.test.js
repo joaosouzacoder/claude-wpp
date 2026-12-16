@@ -298,3 +298,140 @@ test('reconciliação no boot pega job que ficou em sending (reinício no meio d
   assert.equal(c.outbox.get(d.id).status, 'pending')
   assert.match(c.avisos.join('\n'), /reiniciei|não sei se chegou/i)
 })
+
+test('canSend preserva envios aprovados enquanto a conta de destino está indisponível e respeita a tolerância', async () => {
+  let relogio = 1000
+  let botAberto = false
+  const db = openDb(':memory:')
+  const outbox = createOutbox({ db, now: () => relogio })
+  const enviados = []
+  const avisos = []
+
+  const scheduler = createScheduler({
+    outbox,
+    now: () => relogio,
+    toleranceSec: 3600,
+    log: { error() {} },
+    notify: async (t) => { avisos.push(t) },
+    canSend: (job) => (job.sender === 'bot' ? botAberto : true),
+    send: async (job) => { enviados.push({ id: job.id, sender: job.sender }); return { ok: true, waId: `WA-${job.id}` } },
+    decide: async () => ({ send: true, reason: 'ok' }),
+  })
+
+  const pessoal = outbox.create({ chatJid: '5@s.whatsapp.net', chatName: 'Jane', body: 'oi' })
+  const doBot = outbox.create({ chatJid: '6@s.whatsapp.net', chatName: 'Bob', body: 'aviso', bodyBot: 'Aviso formal.', scheduledFor: 1000 })
+  const doBotTarde = outbox.create({ chatJid: '7@s.whatsapp.net', chatName: 'Ana', body: 'tarde', bodyBot: 'Tarde.', scheduledFor: 1000 })
+  outbox.approve(pessoal.id, 'me')
+  outbox.approve(doBot.id, 'bot')
+  outbox.approve(doBotTarde.id, 'bot')
+
+  await scheduler.tick()
+  assert.equal(outbox.get(pessoal.id).status, 'sent', 'envio pessoal segue normal')
+  assert.equal(outbox.get(doBot.id).status, 'approved', 'envio do bot não falha enquanto bot está fechado')
+  assert.equal(outbox.get(doBotTarde.id).status, 'approved')
+
+  // Bot volta dentro da tolerância: envia doBot (cancelamos doBotTarde só depois do teste de atraso).
+  outbox.cancel(doBotTarde.id)
+  botAberto = true
+  await scheduler.tick()
+  assert.equal(outbox.get(doBot.id).status, 'sent')
+
+  // Novo job do bot que passa da tolerância enquanto o bot está fechado vira pending (atrasado).
+  botAberto = false
+  const atrasa = outbox.create({ chatJid: '8@s.whatsapp.net', chatName: 'Leo', body: 'expira', bodyBot: 'Expira.', scheduledFor: 2000 })
+  outbox.approve(atrasa.id, 'bot')
+  relogio = 2000 + 3601
+  await scheduler.tick()
+  assert.equal(outbox.get(atrasa.id).status, 'pending')
+  assert.match(avisos.join('\n'), /atras/i)
+
+  // Envio imediato (scheduled_for = null) também respeita a tolerância via decided_at
+  // e volta para pending em vez de sair horas ou dias depois.
+  relogio = 10000
+  const imediato = outbox.create({ chatJid: '9@s.whatsapp.net', chatName: 'Bia', body: 'agora', bodyBot: 'Agora.' })
+  outbox.approve(imediato.id, 'bot')
+  relogio = 10000 + 3601
+  await scheduler.tick()
+  assert.equal(outbox.get(imediato.id).status, 'pending')
+  assert.match(avisos.at(-1), /atras/i)
+  assert.match(avisos.at(-1), /"Agora\."/, 'aviso de atraso do bot mostra body_bot (textoDe)')
+  assert.match(avisos.at(-1), new RegExp(`/bot ${imediato.id}`))
+  db.close()
+})
+
+test('desconexão durante verificar(job) não marca failed: revalida canSend antes de markSending', async () => {
+  let relogio = 1000
+  let botAberto = true
+  let chamouSend = false
+  const db = openDb(':memory:')
+  const outbox = createOutbox({ db, now: () => relogio })
+
+  const scheduler = createScheduler({
+    outbox,
+    now: () => relogio,
+    toleranceSec: 3600,
+    log: { error() {} },
+    notify: async () => {},
+    canSend: (job) => (job.sender === 'bot' ? botAberto : true),
+    decide: async () => {
+      botAberto = false // conta caiu enquanto o verificador decidia
+      return { send: true, reason: 'pode mandar' }
+    },
+    send: async () => {
+      chamouSend = true
+      return { ok: false, error: 'WhatsApp não está conectado' }
+    },
+  })
+
+  const job = outbox.create({ kind: 'conditional', chatJid: '5@s.whatsapp.net', chatName: 'Jane', body: 'oi', bodyBot: 'Olá.', checkPrompt: 'respondeu?' })
+  outbox.approve(job.id, 'bot')
+
+  await scheduler.tick()
+  assert.equal(chamouSend, false, 'não deve tentar enviar depois de cair durante verificar()')
+  assert.equal(outbox.get(job.id).status, 'approved', 'permanece aprovado em vez de virar failed')
+  db.close()
+})
+
+test('tolerância que expira durante verificar(job) ou durante job anterior reabre para pending em vez de enviar atrasado', async () => {
+  let relogio = 1000
+  const db = openDb(':memory:')
+  const outbox = createOutbox({ db, now: () => relogio })
+  const enviados = []
+  const avisos = []
+
+  const scheduler = createScheduler({
+    outbox,
+    now: () => relogio,
+    toleranceSec: 3600,
+    log: { error() {} },
+    notify: async (t) => { avisos.push(t) },
+    decide: async () => {
+      relogio = 1000 + 3601 // prazo estourou enquanto o verificador decidia
+      return { send: true, reason: 'ok' }
+    },
+    send: async (job) => {
+      enviados.push(job.id)
+      relogio = 5000 + 3601 // primeiro job demorou e estourou a tolerância do segundo
+      return { ok: true, waId: `WA-${job.id}` }
+    },
+  })
+
+  const cond = outbox.create({ kind: 'conditional', chatJid: '5@s.whatsapp.net', chatName: 'Jane', body: 'informal', bodyBot: 'Formal.', scheduledFor: 1000, checkPrompt: 'ok?' })
+  outbox.approve(cond.id, 'bot')
+  await scheduler.tick()
+  assert.deepEqual(enviados, [])
+  assert.equal(outbox.get(cond.id).status, 'pending')
+  assert.match(avisos.at(-1), /"Formal\."/)
+
+  // Segundo cenário: primeiro job no mesmo tick avança o relógio além da tolerância do segundo.
+  relogio = 5000
+  const primeiro = outbox.create({ chatJid: '6@s.whatsapp.net', chatName: 'Ana', body: 'primeiro', scheduledFor: 5000 })
+  const segundo = outbox.create({ chatJid: '7@s.whatsapp.net', chatName: 'Bob', body: 'segundo', scheduledFor: 5000 })
+  outbox.approve(primeiro.id, 'me')
+  outbox.approve(segundo.id, 'me')
+  await scheduler.tick()
+  assert.deepEqual(enviados, [primeiro.id])
+  assert.equal(outbox.get(primeiro.id).status, 'sent')
+  assert.equal(outbox.get(segundo.id).status, 'pending')
+  db.close()
+})

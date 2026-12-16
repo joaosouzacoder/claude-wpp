@@ -10,7 +10,7 @@ import { runClaude, oneShotClaude, execCli } from './claude.js'
 import { classificadorClaude } from './intent.js'
 import { transcribe } from './transcribe.js'
 import { formatDraft, formatDirect } from './wpp.js'
-import { contaPessoalPareada, montarContaPessoal } from './boot.js'
+import { contaPessoalPareada, montarContaPessoal, conectarBot, estadoPessoalDe } from './boot.js'
 import { limparMediaAntiga, podarMidia } from './media.js'
 import { createOutbox } from './outbox.js'
 import { createNotifier } from './notify.js'
@@ -193,7 +193,7 @@ async function main() {
   if (revisor.ativo) log.info(`revisão de PR liberada para ${config.prReviewers.length} número(s), repos de ${config.prReviewOwners.join(', ')}.`)
 
   log.info(`${sessions.list().length} sessão(ões) recuperada(s) do estado.`)
-  await whatsapp.connect()
+  await conectarBot(whatsapp, log)
 
   let pessoal = contaPessoalPareada(config) ? montarContaPessoal(config, avisar, log, bot) : null
   if (!pessoal && config.personalNumber) {
@@ -260,7 +260,7 @@ async function main() {
     onUndo: pessoal ? () => pessoal.wpp.undo() : null,
     tasks: pessoal ? tarefas : null,
     sessionList: () => sessions.list().map((s) => ({ name: s.name, cwd: s.cwd, busy: Boolean(s.busy) })),
-    personalState: pessoal ? () => pessoal.me.state() : null,
+    personalState: estadoPessoalDe(config, pessoal),
     notifier: createNotifier({ send: avisar, dedupMs: config.notifyDedupMs }),
     contacts: pessoal ? createContactResolver(pessoal.db) : null,
     mediaDir: config.mediaDir,

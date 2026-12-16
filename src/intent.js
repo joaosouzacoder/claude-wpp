@@ -4,6 +4,7 @@
 // before — so a doubtful reading costs one normal prompt, never a wrong send.
 
 import { oneShotClaude } from './claude.js'
+import { desembrulharMensagem, contextoMensagem } from './capture.js'
 
 const NENHUM = 'NENHUM'
 // Long text is a prompt for the session, not an instruction to the bot.
@@ -57,7 +58,7 @@ export function lerIntencao(saida, conhecidos) {
 
 // Text quoted from one of the bot's own messages, when he answers one.
 export function textoCitado(raw) {
-  const q = raw?.message?.extendedTextMessage?.contextInfo?.quotedMessage
+  const q = desembrulharMensagem(contextoMensagem(raw?.message)?.quotedMessage)
   return q?.conversation ?? q?.extendedTextMessage?.text ?? q?.documentMessage?.caption ?? null
 }
 

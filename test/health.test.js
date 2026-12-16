@@ -8,9 +8,13 @@ import { lerSaude, avaliar, checar } from '../src/health.js'
 const SAUDAVEL = { saudavel: true, motivo: null }
 const DOENTE = { saudavel: false, motivo: 'WhatsApp do bot está "closed"' }
 
-test('lerSaude: só wa open é saudável', () => {
+test('lerSaude: wa e me (quando presente) precisam estar open', () => {
   assert.deepEqual(lerSaude({ ok: true, status: 200, corpo: { wa: 'open' } }), SAUDAVEL)
+  assert.deepEqual(lerSaude({ ok: true, status: 200, corpo: { wa: 'open', me: 'open' } }), SAUDAVEL)
   assert.equal(lerSaude({ ok: true, status: 200, corpo: { wa: 'connecting' } }).saudavel, false)
+  const meFechado = lerSaude({ ok: true, status: 200, corpo: { wa: 'open', me: 'closed' } })
+  assert.equal(meFechado.saudavel, false)
+  assert.match(meFechado.motivo, /pessoal.*"closed"/)
   assert.match(lerSaude({ erro: 'timeout' }).motivo, /não respondeu \(timeout\)/)
   assert.match(lerSaude({ ok: false, status: 502 }).motivo, /HTTP 502/)
 })

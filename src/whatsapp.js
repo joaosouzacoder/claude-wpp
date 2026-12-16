@@ -4,6 +4,7 @@ import qrcode from 'qrcode-terminal'
 import * as baileys from '@whiskeysockets/baileys'
 import { sameNumber, senderNumber, normalizeNumber } from './numbers.js'
 import { saveMedia } from './media.js'
+import { desembrulharMensagem, contextoMensagem } from './capture.js'
 
 const makeWASocket = baileys.makeWASocket ?? baileys.default
 const { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage } = baileys
@@ -25,15 +26,13 @@ function tamanho(m) {
 // A forward carries the sender's phone, not the sender's words: the relay
 // treats it as content that reached the bot, never as a reply to it.
 export function encaminhada(msg) {
-  const m = msg?.message ?? {}
-  const ctx = (m.imageMessage ?? m.videoMessage ?? m.audioMessage ?? m.documentMessage
-    ?? m.documentWithCaptionMessage?.message?.documentMessage ?? m.extendedTextMessage)?.contextInfo
+  const ctx = contextoMensagem(msg?.message)
   return Boolean(ctx?.isForwarded || Number(ctx?.forwardingScore ?? 0) > 0)
 }
 
 // Separates what can be decided without touching the network from the download.
 export function classificar(msg) {
-  const m = msg?.message
+  const m = desembrulharMensagem(msg?.message)
   if (!m) return { kind: 'text', text: '', mimetype: null }
 
   if (m.imageMessage) {
@@ -55,8 +54,7 @@ export function classificar(msg) {
       size: tamanho(m.videoMessage),
     }
   }
-  // A document sent with a caption arrives wrapped one level deeper.
-  const doc = m.documentMessage ?? m.documentWithCaptionMessage?.message?.documentMessage
+  const doc = m.documentMessage
   if (doc) {
     return {
       kind: 'document',
@@ -278,9 +276,20 @@ export function createWhatsapp({
     const { version } = await buscarVersao()
 
     estado = 'connecting'
-    sock = criarSocket({ version, auth: state, logger: loggerMudo, markOnlineOnConnect: false })
+    // Ignore WhatsApp Status broadcasts (stories): Baileys 7.2+ still sends a
+    // clean <ack class="status"> so the server never stalls the offline backlog,
+    // without decrypting or downloading contacts' stories into the media archive.
+    sock = criarSocket({
+      version,
+      auth: state,
+      logger: loggerMudo,
+      markOnlineOnConnect: false,
+      shouldIgnoreJid: (jid) => jid === 'status@broadcast',
+    })
 
-    sock.ev.on('creds.update', saveCreds)
+    sock.ev.on('creds.update', () => {
+      Promise.resolve(saveCreds()).catch((e) => log.error(`[${label}] falha ao salvar credenciais: ${e?.message ?? e}`))
+    })
 
     sock.ev.on('connection.update', (update) => {
       const { connection, lastDisconnect, qr } = update
@@ -300,7 +309,9 @@ export function createWhatsapp({
 
       if (connection === 'close') {
         estado = 'closed'
-        const motivo = lastDisconnect?.error?.output?.statusCode
+        const erro = lastDisconnect?.error
+        const motivo = erro?.output?.statusCode
+        const detalhe = erro?.message && erro.message !== String(motivo) ? ` — ${erro.message}` : ''
         if (motivo === DisconnectReason.loggedOut || motivo === DisconnectReason.connectionReplaced) {
           // Credentials are dead (unlinked from the phone) or this session was
           // just taken over by another device linking the same account —
@@ -308,14 +319,14 @@ export function createWhatsapp({
           // getting rejected or replaced, and whoever awaited connect() would
           // wait for an `open` that is never coming.
           const motivoTexto = motivo === DisconnectReason.loggedOut ? 'encerrada no aparelho' : 'substituída por outro aparelho vinculado'
-          log.error(`[${label}] sessão ${motivoTexto}.`)
+          log.error(`[${label}] sessão ${motivoTexto} (${motivo}${detalhe}).`)
           assentar('reject', Object.assign(
             new Error(`sessão do ${label} foi ${motivoTexto}`), { deslogado: true },
           ))
           return
         }
         // 515 right after pairing is WhatsApp asking for a restart, not a fault.
-        log.warn(`[${label}] caiu (${motivo}).`)
+        log.warn(`[${label}] caiu (${motivo ?? '?'}${detalhe}).`)
         reconectar()
       }
     })

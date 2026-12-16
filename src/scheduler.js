@@ -15,6 +15,7 @@ export function createScheduler({
   send,
   decide,
   notify,
+  canSend = null,
   now = () => Math.floor(Date.now() / 1000),
   toleranceSec = UMA_HORA,
   timezone = null,
@@ -26,12 +27,25 @@ export function createScheduler({
 
   const avisar = (texto) => Promise.resolve(notify?.(texto)).catch((e) => log.error?.(e.message ?? e))
 
-  async function atrasado(job, agora) {
-    const minutos = Math.round((agora - job.scheduled_for) / 60)
-    outbox.reopen(job.id, `atrasado ${minutos}min`)
+  function referenciaDe(job) {
+    return job.scheduled_for ?? job.decided_at ?? job.created_at
+  }
+
+  function passouDaTolerancia(job, agora) {
+    const referencia = referenciaDe(job)
+    return referencia != null && agora - referencia > toleranceSec ? referencia : null
+  }
+
+  async function atrasado(job, agora, referencia = referenciaDe(job)) {
+    const minutos = Math.round((agora - referencia) / 60)
+    if (!outbox.reopen(job.id, `atrasado ${minutos}min`)) return
+    const quandoTexto = job.scheduled_for != null
+      ? `estava marcada para ${quando(job.scheduled_for, timezone)} e atrasou ${minutos}min`
+      : `foi aprovada há ${minutos}min e atrasou enquanto a conta estava indisponível`
+    const comando = job.sender === 'bot' ? `/bot ${job.id}` : `/ok ${job.id}`
     await avisar(
-      `[wpp] #${job.id} estava marcada para ${quando(job.scheduled_for, timezone)} e atrasou ${minutos}min — não mandei fora de hora.\n` +
-      `Para ${comoChamar(job)}: "${job.body}"\n/ok ${job.id} manda agora, /no ${job.id} descarta.`,
+      `[wpp] #${job.id} ${quandoTexto} — não mandei fora de hora.\n` +
+      `Para ${comoChamar(job)}: "${textoDe(job)}"\n${comando} manda agora, /no ${job.id} descarta.`,
     )
   }
 
@@ -65,6 +79,16 @@ export function createScheduler({
   // write-back leaves a row a restart can flag for a human instead of one
   // that still reads `approved` and looks safe to send again.
   async function despachar(job) {
+    // Re-check right before claiming `sending`: a conditional job (or an earlier
+    // job in the same tick) can take long enough for the window to expire or
+    // the target account to drop.
+    const agora = now()
+    const referencia = passouDaTolerancia(job, agora)
+    if (referencia != null) {
+      await atrasado(job, agora, referencia)
+      return
+    }
+    if (canSend && !canSend(job)) return
     if (!outbox.markSending(job.id)) return // /no or /edit raced us; not ours to send anymore
 
     const { ok, waId, error } = await send(job)
@@ -108,13 +132,18 @@ export function createScheduler({
     if (rodando) return
     rodando = true
     try {
-      const agora = now()
-      for (const job of outbox.due(agora)) {
+      for (const job of outbox.due(now())) {
         try {
-          if (job.scheduled_for != null && agora - job.scheduled_for > toleranceSec) {
-            await atrasado(job, agora)
+          const agora = now()
+          const referencia = passouDaTolerancia(job, agora)
+          if (referencia != null) {
+            await atrasado(job, agora, referencia)
             continue
           }
+          // Keep approved jobs parked while their target WhatsApp account is not
+          // open (e.g. degraded boot after 401 or a brief reconnect) instead of
+          // failing them permanently; toleranceSec above still prevents late sends.
+          if (canSend && !canSend(job)) continue
           if (job.kind === 'conditional' && !(await verificar(job))) continue
           await despachar(job)
         } catch (err) {

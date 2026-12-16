@@ -1326,3 +1326,93 @@ test('a sessão do wpp é refeita quando as instruções do agente mudam', async
   await handler.handle('/wpp segunda')
   assert.notEqual(sessions.get('wpp').createdAt, antes, 'devia ter recriado a sessão')
 })
+
+test('falha ao entregar resposta no WhatsApp é registrada no log e não trava a fila', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'handler-log-'))
+  const sessions = createSessions({ store: createStore(join(dir, 'state.json')), defaultCwd: dir })
+  const erros = []
+  const handler = createHandler({
+    sessions,
+    run: async () => ({ ok: false, text: '', sessionId: 'sid-1', error: 'billing past due' }),
+    transcribe: async () => ({ ok: true, text: '' }),
+    reply: async () => { throw new Error('Connection Closed') },
+    log: { info: () => {}, warn: () => {}, error: (m) => erros.push(m), debug: () => {} },
+    config: { slowNoticeMs: 1000, timeoutMs: 1000, maxMessageChars: 50, claudeBin: 'claude', defaultCwd: dir },
+  })
+  await handler.handle('oi')
+  assert.equal(erros.length, 1)
+  assert.match(erros[0], /falha ao entregar resposta.*Connection Closed/)
+  assert.equal(sessions.active().busy, false)
+})
+
+test('citar resposta encaminhada em conversa temporária (ephemeralMessage) responde pelo relay e não chama o Claude', async () => {
+  const { relay, enviados } = await relayComResposta()
+  let chamouClaude = false
+  const { handler, ditos } = montar({
+    relay,
+    run: async () => { chamouClaude = true; return { ok: true, text: 'não era pra rodar', sessionId: 's1', error: null } },
+  })
+
+  await handler.handle({
+    text: 'confirma sim',
+    media: null,
+    raw: {
+      key: { id: 'MSG-EPHEM-1' },
+      message: {
+        ephemeralMessage: {
+          message: {
+            extendedTextMessage: { text: 'confirma sim', contextInfo: { stanzaId: 'OWNER-1' } },
+          },
+        },
+      },
+    },
+  })
+
+  assert.equal(chamouClaude, false, 'citação em ephemeralMessage não pode cair na sessão do Claude')
+  assert.equal(enviados.length, 1)
+  assert.match(ditos.at(-1), /Mandei pelo bot/)
+})
+
+test('imagem ou documento sem legenda citando resposta do relay nunca chega ao Claude', async () => {
+  const { relay, enviados } = await relayComResposta()
+  let chamouClaude = false
+  const { handler, ditos, dir } = montar({
+    relay,
+    run: async () => { chamouClaude = true; return { ok: true, text: 'não era pra rodar', sessionId: 's1', error: null } },
+  })
+  const img = arquivoFalso(dir, 'foto.jpg')
+
+  await handler.handle({
+    text: '',
+    media: { kind: 'image', path: img },
+    raw: {
+      key: { id: 'MSG-EPHEM-IMG' },
+      message: {
+        ephemeralMessage: {
+          message: {
+            imageMessage: { mimetype: 'image/jpeg', contextInfo: { stanzaId: 'OWNER-1' } },
+          },
+        },
+      },
+    },
+  })
+
+  await handler.handle({
+    text: '',
+    media: { kind: 'document', path: img, fileName: 'doc.pdf' },
+    raw: {
+      key: { id: 'MSG-EPHEM-DOC' },
+      message: {
+        ephemeralMessage: {
+          message: {
+            documentMessage: { fileName: 'doc.pdf', contextInfo: { stanzaId: 'OWNER-1' } },
+          },
+        },
+      },
+    },
+  })
+
+  assert.equal(chamouClaude, false, 'mídia sem legenda citando relay não pode acionar o Claude')
+  assert.equal(enviados.length, 0)
+  assert.match(ditos.at(-1), /mande texto/i)
+})

@@ -6,6 +6,7 @@ import { promptComImagem, promptComArquivo, extrairArquivos } from './media.js'
 import { mimetypeDe } from './mimetypes.js'
 import { formatDraft, formatQueue } from './wpp.js'
 import { createIntent, textoCitado } from './intent.js'
+import { contextoMensagem } from './capture.js'
 
 const SESSAO_WPP = 'wpp'
 
@@ -229,8 +230,9 @@ export function createHandler({ sessions, run, transcribe, reply, replyFile = nu
       else log?.warn?.(`[${sessao.name}] turno falhou em ${segundos}s: ${String(r.error ?? '').slice(0, 160)}`)
 
       // A delivery failure here (WhatsApp send rejecting) must never strand
-      // whatever is already queued behind this turn.
-      await responder(sessao.name, r.ok ? r.text : `Erro: ${r.error}`, sessao.cwd).catch(() => {})
+      // whatever is already queued behind this turn, but must still be logged.
+      await responder(sessao.name, r.ok ? r.text : `Erro: ${r.error}`, sessao.cwd)
+        .catch((err) => log?.error?.(`[${sessao.name}] falha ao entregar resposta no WhatsApp: ${err?.message ?? err}`))
     } finally {
       sessao.busy = false
       sessao.abort = null
@@ -599,9 +601,12 @@ export function createHandler({ sessions, run, transcribe, reply, replyFile = nu
     }
 
     // Quoting a relayed reply answers that person; it is not a request for
-    // Claude and never reaches a session.
-    const citada = relay?.porCitacao(raw?.message?.extendedTextMessage?.contextInfo?.stanzaId)
-    if (citada && texto?.trim()) return responderRelay(citada, texto.trim())
+    // Claude and never reaches a session, even for captionless media.
+    const citada = relay?.porCitacao(contextoMensagem(raw?.message)?.stanzaId)
+    if (citada) {
+      if (!texto?.trim()) return reply('Para responder uma mensagem encaminhada, mande texto (ou legenda junto da mídia).')
+      return responderRelay(citada, texto.trim())
+    }
 
     const cmd = parse(texto)
 
